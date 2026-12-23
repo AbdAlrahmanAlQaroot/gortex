@@ -380,7 +380,7 @@ type warmupTimings struct {
 	// err prevents an incomplete repair from being promoted to enriched by
 	// the outer startup owner even when its context remains live.
 	err               error
-	resolveErr        error // failed startup resolve: still queryable, but warmup_incomplete until a catch-up succeeds
+	resolveErr        error // failed startup resolve or derived links: still queryable, but warmup_incomplete until a catch-up succeeds
 	masterFailed      bool  // the pre-enrichment (master) resolve failed: only a master + cross-repo rerun clears it
 	enrichErr         error // failed or partial semantic enrichment: reported as detail on enrichment_complete
 	prelude           time.Duration
@@ -1504,18 +1504,24 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	phaseStart = time.Now()
 	logger.Info("daemon: warmup phase start", zap.String("phase", "end_batch"), zap.Bool("changed", anyChanged), zap.Bool("exact", exactWarmDelta))
 	publishReadinessPhase(state, "end_batch", true, nil)
-	switch {
-	case !anyChanged:
-		state.multiIndexer.ResetBatch()
-	case exactWarmDelta:
-		// Clear the outer batch flags first, then execute only the exact
-		// invalidation families carried by the reconciled files.
-		state.multiIndexer.ResetBatch()
-		report := state.multiIndexer.RunIncrementalDerivedPasses(ctx, deltaPlans)
-		logger.Info("daemon: exact warm derived passes complete", zap.Any("report", report))
-	default:
-		state.multiIndexer.EndBatchContext(ctx)
-	}
+	// The batch scope is gone after the first run, so a repeat of EndBatchContext
+	// derives the links of the whole graph.
+	derivedErr := repeatRefusedWrite(ctx, logger, func(ctx context.Context) error {
+		return state.multiIndexer.FailOnRefusedWrite("derive links at startup", func() {
+			switch {
+			case !anyChanged:
+				state.multiIndexer.ResetBatch()
+			case exactWarmDelta:
+				// Clear the outer batch flags first, then execute only the exact
+				// invalidation families carried by the reconciled files.
+				state.multiIndexer.ResetBatch()
+				report := state.multiIndexer.RunIncrementalDerivedPasses(ctx, deltaPlans)
+				logger.Info("daemon: exact warm derived passes complete", zap.Any("report", report))
+			default:
+				state.multiIndexer.EndBatchContext(ctx)
+			}
+		})
+	})
 	if ctx.Err() != nil {
 		return nil, timings
 	}
@@ -1546,6 +1552,14 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			resolveOK = timings.crossCatchupSucceeded(logger)
 		}
 		logger.Info("daemon: post-batch workspace eligibility change forced full cross-repo catch-up")
+	}
+	if derivedErr != nil {
+		// A cross-repo catch-up above derives no links, so it does not clear
+		// this; only retryWarmupCatchup does.
+		resolveOK = false
+		if timings.resolveErr == nil {
+			timings.resolveErr = derivedErr
+		}
 	}
 	timings.endBatch = time.Since(phaseStart)
 	logger.Info("daemon: warmup phase done",

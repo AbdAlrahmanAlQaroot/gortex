@@ -192,7 +192,7 @@ func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 			if tc.wantLog != "" {
 				require.Len(t, logs.FilterMessage(tc.wantLog).All(), 1, "the injected failure must reach the selected resolve pass")
 			}
-			repeats := logs.FilterMessage("daemon: the store refused a write of a startup resolve pass; repeating the pass").All()
+			repeats := logs.FilterMessage("daemon: the store refused a write of a startup pass; repeating the pass").All()
 			if tc.repeated {
 				require.Len(t, repeats, 1, "a refused write is repeated once")
 			} else {

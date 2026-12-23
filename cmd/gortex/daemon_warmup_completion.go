@@ -75,19 +75,19 @@ func publishWarmupCompletion(ctx context.Context, state *daemonState, controller
 	logWarmupSummary(logger, warmup, queryable, elapsed)
 }
 
-// repeatRefusedWrite runs one whole startup resolve pass, and once more when
-// the store refused one of its writes: a refused pass leaves references
-// unresolved. The repeat has to come before the steps that read them (the
-// name-only cross-repo pass, enrichment, the derived links, the base copies).
-// retryWarmupCatchup is the fallback for a second refusal and for every other
-// failure. It comes after those steps, repeats only the derived links, and holds
-// edits back meanwhile.
+// repeatRefusedWrite runs one whole startup pass (a resolve, or the derived
+// links), and once more when the store refused one of its writes: a refused pass
+// leaves references unresolved or links out. The repeat has to come before the
+// steps that read them (the name-only cross-repo pass, enrichment, the derived
+// links, the base copies). retryWarmupCatchup is the fallback for a second
+// refusal and for every other failure. It comes after those steps, repeats only
+// the derived links, and holds edits back meanwhile.
 func repeatRefusedWrite(ctx context.Context, logger *zap.Logger, pass func(context.Context) error) error {
 	err := pass(ctx)
 	if !errors.Is(err, resolver.ErrReindexWriteRefused) || ctx.Err() != nil {
 		return err
 	}
-	logger.Warn("daemon: the store refused a write of a startup resolve pass; repeating the pass", zap.Error(err))
+	logger.Warn("daemon: the store refused a write of a startup pass; repeating the pass", zap.Error(err))
 	return pass(ctx)
 }
 

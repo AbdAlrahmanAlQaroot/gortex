@@ -317,7 +317,8 @@ func TestFill(t *testing.T) {
 
 // A refused write must not show in the graph a startup ends with: the warmup
 // repeats the refused pass before any later step reads its links. That includes
-// the dataflow step, which does not report a refused write itself.
+// the steps that do not report a refused write themselves: the one that leads
+// arguments to parameters, and the ones that derive links.
 func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
 	t.Setenv("GORTEX_RESOLVE_CHUNK_SIZE", "16")
@@ -341,10 +342,11 @@ func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 		"last before ready": refuseBatch(normal.readyBatches),
 		"first after ready": refuseBatch(normal.readyBatches + 1),
 		"dataflow":          refuseFirst(toParameter),
+		"derived":           refuseFirst(toOutsideCall),
 	} {
 		t.Run(name, func(t *testing.T) {
 			start := runColdStart(t, repo, refuse)
-			require.Len(t, start.logs.FilterMessage("daemon: the store refused a write of a startup resolve pass; repeating the pass").All(), 1)
+			require.Len(t, start.logs.FilterMessage("daemon: the store refused a write of a startup pass; repeating the pass").All(), 1)
 			assert.NoError(t, start.warmup.resolveErr)
 			got := start.graph()
 			assert.Empty(t, onlyIn(want, got), "missing after the refused write")
@@ -353,39 +355,44 @@ func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 	}
 }
 
-// A startup whose repeat is refused as well ends incomplete. It stays that way
-// until a later retry has bound the references and derived their links, and the
-// store has kept every one of these writes. Then its graph is the one of a
-// startup without a refusal.
+// A startup whose repeat is refused as well ends incomplete, even if that cost it
+// derived links only. It stays that way until a later retry has bound the
+// references and derived their links, and the store has kept every one of these
+// writes. Then its graph is the one of a startup without a refusal.
 func TestIncompleteStartupWaitsForTheDerivedLinks(t *testing.T) {
 	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
 	t.Setenv("GORTEX_RESOLVE_CHUNK_SIZE", "16")
 	repo := writeShelfRepository(t)
 	want := runColdStart(t, repo, refuseNone).graph()
+	refuseOutsideCalls := func(_ int64, targets []string) bool { return slices.ContainsFunc(targets, toOutsideCall) }
 
-	start := runColdStart(t, repo, refuseAll)
-	require.ErrorIs(t, start.warmup.resolveErr, resolver.ErrReindexWriteRefused)
-	controller := &realController{graph: start.store}
-	publishWarmupCompletion(t.Context(), start.state, controller, start.logger, indexer.NewViewBuildGate(), start.warmup, time.Millisecond, time.Second)
-	requireComplete := func(complete bool, when string) {
-		t.Helper()
-		_, owed := graph.FindRepoWork(start.store.RepoWork(""), graph.RepoWorkGlobalPasses)
-		require.Equal(t, complete, controller.IsEnriched(), when)
-		require.Equal(t, complete, !controller.WarmupIncomplete(), when)
-		require.Equal(t, complete, !start.state.multiIndexer.RelationsPending(), when)
-		require.Equal(t, complete, !owed, when)
-	}
-	requireComplete(false, "after the startup")
+	for name, refuse := range map[string]refusal{"every write": refuseAll, "derived links": refuseOutsideCalls} {
+		t.Run(name, func(t *testing.T) {
+			start := runColdStart(t, repo, refuse)
+			require.ErrorIs(t, start.warmup.resolveErr, resolver.ErrReindexWriteRefused)
+			controller := &realController{graph: start.store}
+			publishWarmupCompletion(t.Context(), start.state, controller, start.logger, indexer.NewViewBuildGate(), start.warmup, time.Millisecond, time.Second)
+			requireComplete := func(complete bool, when string) {
+				t.Helper()
+				_, owed := graph.FindRepoWork(start.store.RepoWork(""), graph.RepoWorkGlobalPasses)
+				require.Equal(t, complete, controller.IsEnriched(), when)
+				require.Equal(t, complete, !controller.WarmupIncomplete(), when)
+				require.Equal(t, complete, !start.state.multiIndexer.RelationsPending(), when)
+				require.Equal(t, complete, !owed, when)
+			}
+			requireComplete(false, "after the startup")
 
-	retry := func(refuse refusal) {
-		start.store.refuse.Store(refuse)
-		retryWarmupCatchup(t.Context(), start.state, controller, start.logger, start.warmup, time.Now(), []time.Duration{0})
+			retry := func(refuse refusal) {
+				start.store.refuse.Store(refuse)
+				retryWarmupCatchup(t.Context(), start.state, controller, start.logger, start.warmup, time.Now(), []time.Duration{0})
+			}
+			retry(refuseOutsideCalls)
+			requireComplete(false, "after a retry that lost a derived link")
+			retry(refuseNone)
+			requireComplete(true, "after a retry without a refusal")
+			got := start.graph()
+			assert.Empty(t, onlyIn(want, got), "missing after the retry")
+			assert.Empty(t, onlyIn(got, want), "added by the retry")
+		})
 	}
-	retry(func(_ int64, targets []string) bool { return slices.ContainsFunc(targets, toOutsideCall) })
-	requireComplete(false, "after a retry that lost a derived link")
-	retry(refuseNone)
-	requireComplete(true, "after a retry without a refusal")
-	got := start.graph()
-	assert.Empty(t, onlyIn(want, got), "missing after the retry")
-	assert.Empty(t, onlyIn(got, want), "added by the retry")
 }
