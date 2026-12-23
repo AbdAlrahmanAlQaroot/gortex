@@ -84,6 +84,8 @@ import (
 // expect/actual steps read only the functions and methods of their language.
 // The cross-repository pass no longer binds a call to the first same-named
 // method or function of the caller's own repository.
+// A bare name in a Go file no longer binds to a method: `append(ids, id)` is
+// the builtin, and a variable passed by name is the variable.
 const ResolutionSemanticsVersion = 26
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

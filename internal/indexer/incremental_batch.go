@@ -1796,16 +1796,19 @@ func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[strin
 // restubStubForEdge returns the stub an edge into node is parked on, and
 // whether the stub carries another name than node.
 //
-// A Go call to a method keeps the member form a parse gives it: parked as a
-// plain call, a guess at an unrelated method would be reported as certain.
+// A Go call, launch or write of a method keeps the member form a parse gives
+// it: parked under the bare name it would never bind to a method again.
 func restubStubForEdge(edge *graph.Edge, node *graph.Node, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
 			return graph.UnresolvedMarker + local, local != node.Name
 		}
 	}
-	if edge != nil && edge.Kind == graph.EdgeCalls && node.Kind == graph.KindMethod && strings.HasSuffix(edge.FilePath, ".go") {
-		return graph.UnresolvedMarker + "*." + node.Name, false
+	if edge != nil && node.Kind == graph.KindMethod && strings.HasSuffix(edge.FilePath, ".go") {
+		switch edge.Kind {
+		case graph.EdgeCalls, graph.EdgeSpawns, graph.EdgeWrites:
+			return graph.UnresolvedMarker + "*." + node.Name, false
+		}
 	}
 	return defaultStub, false
 }
