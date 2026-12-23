@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -64,6 +65,11 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 				if graph.EdgeIdentityFor(e) != link {
 					continue
 				}
+				// The in-memory graph hands out its own edges, which other
+				// goroutines read, so the change is made on a copy.
+				parked := *e
+				parked.Meta = maps.Clone(e.Meta)
+				e = &parked
 				if stub := goModuleRestubTarget(e, ""); stub != "" && graph.IsResolvableRefEdge(e.Kind) {
 					// The module pass decides these again from the import.
 					graph.StashRestubProvenance(e)
