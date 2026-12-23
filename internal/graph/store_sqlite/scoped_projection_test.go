@@ -205,7 +205,7 @@ func TestScopedProjectionQueriesStreamWithoutTempBTree(t *testing.T) {
 		}
 	}
 
-	edgeQuery, edgeArgs, ok := scopedEdgeProjectionQuery([]string{"a"}, nil, string(graph.EdgeCalls), baseViewGeneration)
+	edgeQuery, edgeArgs, ok := scopedEdgeSourceProjectionQuery([]string{"a"}, nil, string(graph.EdgeCalls), baseViewGeneration, "")
 	if !ok {
 		t.Fatal("edge query not built")
 	}
@@ -265,69 +265,75 @@ func TestScopedProjectionMultiKindStreamsEveryKind(t *testing.T) {
 	}
 }
 
-func TestScopedEdgeProjectionPlansStayInsideRequestedFiles(t *testing.T) {
+func TestScopedEdgeProjectionPlanStaysInsideRequestedFiles(t *testing.T) {
 	store := openScopedProjectionTestStore(t)
-	for _, tc := range []struct {
-		name     string
-		query    string
-		args     []any
-		required []string
-	}{
-		func() struct {
-			name     string
-			query    string
-			args     []any
-			required []string
-		} {
-			query, args, ok := scopedEdgeProjectionQuery(
-				[]string{"repo"}, []string{"pkg/caller.go"}, string(graph.EdgeCalls), baseViewGeneration,
-			)
-			if !ok {
-				t.Fatal("canonical file query was not built")
-			}
-			return struct {
-				name     string
-				query    string
-				args     []any
-				required []string
-			}{"canonical", query, args, []string{"edges_by_file"}}
-		}(),
-		func() struct {
-			name     string
-			query    string
-			args     []any
-			required []string
-		} {
-			query, args, ok := scopedEdgeSourceProjectionQuery(
-				[]string{"repo"}, []string{"pkg/caller.go"}, string(graph.EdgeCalls), baseViewGeneration, "",
-			)
-			if !ok {
-				t.Fatal("source fallback query was not built")
-			}
-			return struct {
-				name     string
-				query    string
-				args     []any
-				required []string
-			}{"source fallback", query, args, []string{"nodes_by_file", "edges_by_from"}}
-		}(),
+	query, args, ok := scopedEdgeSourceProjectionQuery(
+		[]string{"repo"}, []string{"pkg/caller.go"}, string(graph.EdgeCalls), baseViewGeneration, "",
+	)
+	if !ok {
+		t.Fatal("file query was not built")
+	}
+	plan := scopedProjectionPlan(t, store, query, append(args, int64(0), int64(math.MaxInt64), scopedProjectionPage)...)
+	for _, required := range []string{
+		"nodes_by_file (file_path=? AND view_gen=?)", "edges_by_from (view_gen=? AND from_id=? AND kind=?",
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			args := append(append([]any(nil), tc.args...), int64(0), int64(math.MaxInt64), scopedProjectionPage)
-			plan := scopedProjectionPlan(t, store, tc.query, args...)
-			for _, required := range tc.required {
-				if !strings.Contains(plan, required) {
-					t.Fatalf("query plan missing %s:\n%s", required, plan)
-				}
-			}
-			if strings.Contains(plan, "SCAN e") || strings.Contains(plan, "SCAN n") {
-				t.Fatalf("query plan contains an unbounded table scan:\n%s", plan)
-			}
-		})
+		if !strings.Contains(plan, required) {
+			t.Fatalf("query plan missing %s:\n%s", required, plan)
+		}
+	}
+	if strings.Contains(plan, "SCAN e") || strings.Contains(plan, "SCAN n") {
+		t.Fatalf("query plan contains an unbounded table scan:\n%s", plan)
 	}
 }
 
-func TestScopedEdgeProjectionFallsBackForMalformedFileProvenance(t *testing.T) {
+// Every worktree build leaves a layer with a copy of the file it saved, and
+// hundreds of them can wait for their removal. Reading the file's edges in one
+// layer costs the same number of steps with and without them.
+func TestScopedFileEdgesCostTheSameWithManyLayers(t *testing.T) {
+	store := openScopedProjectionTestStore(t)
+	const (
+		file   = "pkg/edited.go"
+		layers = 40
+	)
+	var nodes []*graph.Node
+	var edges []*graph.Edge
+	for i := range 20 {
+		id := fmt.Sprintf("repo/%s::F%02d", file, i)
+		nodes = append(nodes, &graph.Node{ID: id, Name: fmt.Sprintf("F%02d", i), Kind: graph.KindFunction, FilePath: file, RepoPrefix: "repo"})
+		for line := range 5 {
+			edges = append(edges, &graph.Edge{From: id, To: "unresolved::Callee", Kind: graph.EdgeCalls, FilePath: file, Line: 10*i + line + 1})
+		}
+	}
+	if err := store.AddBatchChecked(nodes, edges); err != nil {
+		t.Fatal(err)
+	}
+	steps := traceReaderVMSteps(t, store)
+	read := func() int64 {
+		steps()
+		rows := 0
+		for range store.EdgesInScopeSeq([]string{"repo"}, []string{file}, graph.EdgeCalls) {
+			rows++
+		}
+		if rows != len(edges) {
+			t.Fatalf("read %d edges, want %d", rows, len(edges))
+		}
+		return steps()
+	}
+	read() // what the first read alone looks up
+	alone := read()
+	for layer := range layers {
+		if err := store.AtGeneration(int64(layer+1)).AddBatchChecked(nodes, edges); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if among := read(); alone == 0 || among != alone {
+		t.Fatalf("%d steps with %d more layers of the file, %d without them", among, layers, alone)
+	}
+}
+
+// A file's edges are the edges of its nodes: one that names no file belongs to
+// it, one that names the file but starts in another does not.
+func TestScopedFileEdgesFollowTheirSourceNode(t *testing.T) {
 	store := openScopedProjectionTestStore(t)
 	const (
 		repo       = "repo"
@@ -342,6 +348,7 @@ func TestScopedEdgeProjectionFallsBackForMalformedFileProvenance(t *testing.T) {
 	}, []*graph.Edge{
 		{From: callerID, To: "unresolved::Canonical", Kind: graph.EdgeCalls, FilePath: callerPath, Line: 1},
 		{From: callerID, To: "unresolved::Malformed", Kind: graph.EdgeReferences, FilePath: "", Line: 2},
+		{From: otherID, To: "unresolved::Foreign", Kind: graph.EdgeCalls, FilePath: callerPath, Line: 3},
 	})
 
 	noise := make([]*graph.Edge, 0, 1024)
@@ -352,17 +359,6 @@ func TestScopedEdgeProjectionFallsBackForMalformedFileProvenance(t *testing.T) {
 		})
 	}
 	store.AddBatch(nil, noise)
-
-	var maxID int64
-	if err := store.db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM edges`).Scan(&maxID); err != nil {
-		t.Fatal(err)
-	}
-	if store.scopedEdgeFileProvenanceCanonical(
-		[]string{repo}, []string{callerPath},
-		[]string{string(graph.EdgeCalls), string(graph.EdgeReferences)}, maxID,
-	) {
-		t.Fatal("malformed edge provenance was accepted as canonical")
-	}
 
 	got := make(map[string]bool)
 	for row := range store.EdgesInScopeSeq(
