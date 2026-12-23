@@ -310,6 +310,7 @@ func (s *Server) retryProjectedSymbolSource(attempt mcpserver.ToolHandlerFunc) m
 			}
 			copy := req
 			copy.Params.Arguments = cloneFreshSymbolArguments(req.GetArguments())
+			started, waited := time.Now(), recordProjectedWatchedWait(ctx, 0)
 			result, err := runProjectedSourceAttempt(ctx, copy, attempt)
 			if !errors.Is(err, errProjectedSourceMoved) {
 				return result, err
@@ -324,8 +325,12 @@ func (s *Server) retryProjectedSymbolSource(attempt mcpserver.ToolHandlerFunc) m
 			if !allowance.afterFreshness {
 				continue
 			}
+			// Pause as long as the attempt worked, its wait for the store not
+			// counted. A read that is superseded again and again then uses at
+			// most half a processor.
+			worked := time.Since(started) - (recordProjectedWatchedWait(ctx, 0) - waited)
 			ceiling, _ := ctx.Value(freshSymbolDeadlineKey{}).(time.Time)
-			if err := waitFreshnessRetry(ctx, ceiling); err != nil {
+			if err := pauseFreshnessRetry(ctx, max(worked, freshnessRetryPause), ceiling); err != nil {
 				return nil, err
 			}
 			if !time.Now().Before(ceiling) {

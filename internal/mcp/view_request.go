@@ -942,7 +942,13 @@ func (s *Server) settleRequestFreshness(
 // even a waiter returning already-completed tickets cannot spin, and never
 // extend the caller's absolute deadline or ignore its cancellation.
 func waitFreshnessRetry(ctx context.Context, deadline time.Time) error {
-	delay := min(10*time.Millisecond, time.Until(deadline))
+	return pauseFreshnessRetry(ctx, freshnessRetryPause, deadline)
+}
+
+const freshnessRetryPause = 10 * time.Millisecond
+
+func pauseFreshnessRetry(ctx context.Context, pause time.Duration, deadline time.Time) error {
+	delay := min(pause, time.Until(deadline))
 	if delay <= 0 {
 		return nil
 	}
