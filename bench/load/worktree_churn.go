@@ -73,7 +73,7 @@ func measureWorktreeChurn(ctx context.Context, o runOptions, p *privateRun, clie
 	// Everything that can fail is set up before the monitor and the agents
 	// start: from there on every path below stops and joins both.
 	if o.Churn.Advance > 0 {
-		if err := os.WriteFile(filepath.Join(p.Root, "gitconfig"), []byte("[user]\n\tname = load\n\temail = load@invalid\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(p.Root, "gitconfig"), []byte(privateGitConfig+"[user]\n\tname = load\n\temail = load@invalid\n"), 0o600); err != nil {
 			return err
 		}
 	}

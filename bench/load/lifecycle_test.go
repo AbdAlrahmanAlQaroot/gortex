@@ -5,9 +5,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zzet/gortex/internal/gitstate"
 )
 
 func gitFixture(t *testing.T) Corpus {
@@ -77,6 +80,38 @@ func TestPrivateClonePinWorktreesAndMutationOwnership(t *testing.T) {
 	}
 }
 
+// The daemon's own Git commands start no background maintenance, which can race
+// a clone, and the daemon still reads its checkouts from their .git files: a
+// Git setting passed in the environment would switch that off.
+func TestPrivateGitSettingsKeepTheDaemonOnMarkerFiles(t *testing.T) {
+	p, err := newPrivateRun(t.Context(), t.TempDir(), "/unused/binary", []Corpus{gitFixture(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(p.SocketDir) })
+	if err := p.addWorktree(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range p.Env {
+		if key, value, _ := strings.Cut(entry, "="); strings.HasPrefix(key, "GIT_") {
+			t.Setenv(key, value)
+		}
+	}
+	for _, repo := range p.Repos {
+		for key, want := range map[string]string{"maintenance.auto": "false", "gc.auto": "0"} {
+			cmd := exec.Command("git", "-C", repo.Path, "config", "--get", key)
+			cmd.Env = p.Env
+			out, err := cmd.CombinedOutput()
+			if got := strings.TrimSpace(string(out)); err != nil || got != want {
+				t.Fatalf("private git %s = %q (%v), want %s", key, got, err, want)
+			}
+		}
+		if _, ok := gitstate.ResolveFamilyDirsFromMarker(repo.Path); !ok && runtime.GOOS != "windows" {
+			t.Fatalf("the daemon would ask git about %s instead of reading its .git file", repo.Path)
+		}
+	}
+}
+
 func TestPrivateOwnershipRejectsSymlinkEscapes(t *testing.T) {
 	c := gitFixture(t)
 	alias := filepath.Join(t.TempDir(), "source-alias")
@@ -107,22 +142,8 @@ func TestPrivateEnvironmentAndManifestValidation(t *testing.T) {
 		key, value, _ := strings.Cut(entry, "=")
 		values[key] = value
 	}
-	if values["GORTEX_DAEMON_SOCKET"] != "/owned/socket" || values["GORTEX_LLM_PROVIDER"] != "" || values["GIT_CONFIG_COUNT"] != "2" || values["GIT_CONFIG_KEY_2"] != "" || values["GIT_DIR"] != "" || values["HOME"] != filepath.Join("/owned", "home") {
+	if values["GORTEX_DAEMON_SOCKET"] != "/owned/socket" || values["GORTEX_LLM_PROVIDER"] != "" || values["GIT_CONFIG_COUNT"] != "" || values["GIT_CONFIG_KEY_2"] != "" || values["GIT_DIR"] != "" || values["HOME"] != filepath.Join("/owned", "home") {
 		t.Fatalf("inherited daemon/git environment: %v", values)
-	}
-	root := t.TempDir()
-	repo := filepath.Join(root, "repo")
-	gitEnv := privateEnv(root, "", os.DevNull)
-	for _, args := range [][]string{{"init", "-q", repo}, {"-C", repo, "config", "--get", "maintenance.auto"}, {"-C", repo, "config", "--get", "gc.auto"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Env = gitEnv
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
-		if got := strings.TrimSpace(string(out)); args[0] == "-C" && got != map[string]string{"maintenance.auto": "false", "gc.auto": "0"}[args[4]] {
-			t.Fatalf("private git %s = %q; background maintenance can race a clone", args[4], got)
-		}
 	}
 	path := filepath.Join(t.TempDir(), "manifest.json")
 	for _, data := range []string{`[]`, `[{}]`, `[{"unknown":true}]`, `[] []`} {

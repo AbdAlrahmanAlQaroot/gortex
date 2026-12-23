@@ -157,7 +157,7 @@ func newPrivateRun(ctx context.Context, scratch, binary string, corpora []Corpus
 		return nil, err
 	}
 	gitConfig := filepath.Join(root, "gitconfig")
-	if err := os.WriteFile(gitConfig, nil, 0o600); err != nil {
+	if err := os.WriteFile(gitConfig, []byte(privateGitConfig), 0o600); err != nil {
 		return nil, err
 	}
 	p.Env = privateEnv(root, p.Socket, gitConfig)
@@ -213,6 +213,14 @@ func canonicalPath(path string) (string, error) {
 	}
 }
 
+// privateGitConfig is the Git config file of every harness-owned daemon. A
+// commit past git's loose-object threshold starts detached auto maintenance,
+// which packs and deletes loose objects while the next clone of that repository
+// is still copying them. The settings belong in the file: a daemon that finds
+// GIT_CONFIG_COUNT in its environment does not trust a checkout's .git files
+// and asks git each time, which a user's daemon does not do.
+const privateGitConfig = "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n"
+
 func privateEnv(root, socket, gitConfig string) []string {
 	values := map[string]string{
 		"HOME": filepath.Join(root, "home"), "USERPROFILE": filepath.Join(root, "home"),
@@ -222,11 +230,6 @@ func privateEnv(root, socket, gitConfig string) []string {
 		"GORTEX_DAEMON_SOCKET": socket, "GORTEX_DAEMON_PIDFILE": filepath.Join(root, "daemon.pid"), "GORTEX_DAEMON_LOGFILE": filepath.Join(root, "daemon.log"),
 		"GORTEX_DAEMON_PPROF_ADDR": "127.0.0.1:0", "GORTEX_TOOLS": "facade-v1", "GORTEX_TOOLS_MODE": "hide",
 		"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": gitConfig, "GIT_TERMINAL_PROMPT": "0",
-		// A commit past git's loose-object threshold starts detached auto
-		// maintenance, which packs and deletes loose objects while the next
-		// clone of that repository is still copying them.
-		"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
-		"GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0",
 	}
 	var env []string
 	for _, entry := range os.Environ() {

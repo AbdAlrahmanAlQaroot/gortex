@@ -24,7 +24,7 @@ func newWorktreeStartupFixture(ctx context.Context, root string, files, changes,
 		return fixture, err
 	}
 	gitConfig := filepath.Join(root, "gitconfig")
-	if err := os.WriteFile(gitConfig, []byte("[user]\nname = Startup benchmark\nemail = startup@example.invalid\n"), 0o600); err != nil {
+	if err := os.WriteFile(gitConfig, []byte(privateGitConfig+"[user]\nname = Startup benchmark\nemail = startup@example.invalid\n"), 0o600); err != nil {
 		return fixture, err
 	}
 	fixture.Env = append(privateEnv(root, filepath.Join(root, "unused.sock"), gitConfig),

@@ -118,7 +118,7 @@ func fixtureGit(ctx context.Context, env []string, dir string, args ...string) e
 }
 
 func fixtureGitOutput(ctx context.Context, env []string, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = env
 	out, err := cmd.Output()
