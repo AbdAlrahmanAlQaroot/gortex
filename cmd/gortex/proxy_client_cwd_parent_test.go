@@ -13,6 +13,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestProxySessionStaysInItsProject: the host starts the server in another
+// project than its own directory, as an editor with several windows does. The
+// calls name that project until the host moves, and again once it is back.
+func TestProxySessionStaysInItsProject(t *testing.T) {
+	host, project, moved := gitProjectDir(t), gitProjectDir(t), gitProjectDir(t)
+	socket := proxyStdioSocket(t)
+	server := startProxyStdioDaemon(t, socket)
+	t.Chdir(host)
+	driver := startProxyStdioDriverIn(t, socket, project)
+	server.waitSession(t)
+	driver.send(t, testMCPInitialize)
+	requireTestResult(t, driver.next(t, proxyStdioDriverWait), "1")
+
+	callCWD := func() string {
+		t.Helper()
+		driver.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{}}}`)
+		requireTestResult(t, driver.next(t, proxyStdioDriverWait), "2")
+		return server.dispatcher.lastCallCWD()
+	}
+	require.Equal(t, project, callCWD())
+	t.Chdir(moved)
+	require.Equal(t, moved, callCWD())
+	t.Chdir(host)
+	require.Equal(t, project, callCWD())
+}
+
 // TestParentProcessCWDHelper is the child half of
 // TestParentProcessCWD_FollowsParentChdir: for each line on stdin it prints
 // what parentProcessCWD reports.
