@@ -7,13 +7,17 @@ import (
 	"time"
 )
 
+// pendingGraphWait is the graph wait of tests that hold the graph work back and
+// expect a pending reply. Other tests keep the daemon's wait: they expect a
+// finished result, and on a loaded machine a short wait ends before it.
+const pendingGraphWait = 100 * time.Millisecond
+
 func newAtomicBatchTestServer(t *testing.T, watcher watcherHistory) *Server {
 	t.Helper()
 	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
 	s := &Server{
-		watcher:             watcher,
-		session:             newSessionState(),
-		mutationReindexWait: 100 * time.Millisecond,
+		watcher: watcher,
+		session: newSessionState(),
 	}
 	// A pending batch hands its graph tickets to a background settler that
 	// writes the final journal. Join it before the journal directory is

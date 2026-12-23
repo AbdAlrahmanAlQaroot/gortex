@@ -229,6 +229,7 @@ func TestAtomicBatchCommitJournalWarningSurvivesPublication(t *testing.T) {
 	// a pre-completed ticket races its own resolution under a local ACK.
 	done := make(chan indexer.MutationResult, 1)
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{done: done})
+	s.mutationReindexWait = pendingGraphWait
 	path := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "old\n")
 	const id = "first-commit-manifest-fails"
 	var injected atomic.Bool

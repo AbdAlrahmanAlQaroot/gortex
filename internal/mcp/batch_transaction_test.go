@@ -785,6 +785,7 @@ func TestAtomicBatchTestServerJoinsSettlerBeforeCleanup(t *testing.T) {
 	var s *Server
 	t.Run("local ack leaves graph pending", func(t *testing.T) {
 		s = newAtomicBatchTestServer(t, mutationTestWatcher{done: done, generation: 7})
+		s.mutationReindexWait = pendingGraphWait
 		path := writeAtomicBatchFixture(t, t.TempDir(), "pending.txt", "old\n")
 		receipt, err := s.runBatchTransaction(t.Context(), []batchEditItem{atomicFileEdit(path, "old", "new")}, "helper-drain")
 		require.NoError(t, err)
@@ -809,6 +810,7 @@ func testPendingGraphReceipt(t *testing.T, mode config.EditAckMode) {
 	done := make(chan indexer.MutationResult, 1)
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled, done: done, generation: 7})
+	s.mutationReindexWait = pendingGraphWait
 	s.editAckMode = mode
 	path := writeAtomicBatchFixture(t, t.TempDir(), "pending.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}
@@ -861,7 +863,7 @@ func TestAtomicBatchDurableRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		restarted := &Server{watcher: mutationTestWatcher{scheduled: &scheduled}, session: newSessionState(), mutationReindexWait: 100 * time.Millisecond}
+		restarted := &Server{watcher: mutationTestWatcher{scheduled: &scheduled}, session: newSessionState()}
 		receipt, err := restarted.runBatchTransaction(context.Background(), []batchEditItem{atomicFileEdit(paths[0], "a0\n", "a1\n"), atomicFileEdit(paths[1], "b0\n", "b1\n")}, "recover-after")
 		if err != nil {
 			t.Fatal(err)

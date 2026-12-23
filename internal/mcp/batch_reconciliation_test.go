@@ -294,6 +294,7 @@ func testAtomicBatchBlockedAdmission(t *testing.T, recoverPrepared bool) {
 	s := newAtomicBatchTestServer(t, w)
 	s.editAckMode = config.EditAckFull
 	t.Cleanup(s.DrainBackground)
+	s.mutationReindexWait = pendingGraphWait
 	t.Cleanup(unblock)
 	root := t.TempDir()
 	a := writeAtomicBatchFixture(t, root, "a.txt", "before\n")
