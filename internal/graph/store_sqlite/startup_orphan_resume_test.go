@@ -2,12 +2,15 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql/driver"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	sqlite "modernc.org/sqlite"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -86,6 +89,63 @@ func TestStartupOrphanResumeAdvancesOverCapSidecarBatches(t *testing.T) {
 	require.Zero(t, countByPrefix(t, store.db, "file_mtimes", prefix))
 }
 
+var slowOrphanRow sync.Once
+
+// On a slow disk a full step does not end within its second. It must be
+// repeated with fewer rows, or the purge repeats it until the daemon stops. The
+// smaller size must not stay when the slow rows are gone.
+func TestStartupOrphanShrinksAStepThatRanOutOfTime(t *testing.T) {
+	slowOrphanRow.Do(func() {
+		require.NoError(t, sqlite.RegisterScalarFunction("gortex_test_slow_orphan_row", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+			time.Sleep(1500 * time.Microsecond)
+			return int64(0), nil
+		}))
+	})
+	store := openPurgeStore(t)
+	ctx := t.Context()
+	const prefix = "gone"
+	const slow = payloadGenerationSweepBatch
+	const live = 2 * slow
+	_, err := store.writerDB.ExecContext(ctx, `INSERT INTO nodes (id, kind, name, file_path, repo_prefix)
+		VALUES ('gone/a', 'function', 'A', 'gone/a.go', 'gone')`)
+	require.NoError(t, err)
+	_, err = store.writerDB.ExecContext(ctx, `WITH RECURSIVE seq(i) AS (
+		SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < ?
+	) INSERT INTO edges (from_id, to_id, kind, line)
+	SELECT 'live/a', iif(i <= ?, 'gone/a', 'live/b'), 'calls', i FROM seq`, slow+live, slow)
+	require.NoError(t, err)
+	_, err = store.writerDB.ExecContext(ctx, `CREATE TRIGGER slow_orphan_edge BEFORE DELETE ON edges
+		BEGIN SELECT gortex_test_slow_orphan_row(); END`)
+	require.NoError(t, err)
+	require.NoError(t, store.ClaimStartupOrphan(ctx, prefix))
+	work, ok := store.repoWorkGet(prefix, graph.RepoWorkStartupOrphan)
+	require.True(t, ok)
+
+	// Fast steps before these rows have earned the full size.
+	resume := &StartupOrphanResume{prefix: prefix, started: work.StartedAt, batch: slow}
+	deferred, smallest := 0, slow
+	for {
+		err = store.ResumeStartupOrphan(ctx, prefix, resume, func(phase string, _ int) {
+			if phase == "incident_edges" {
+				smallest = min(smallest, resume.batch)
+			}
+		})
+		if err == nil {
+			break
+		}
+		require.ErrorIs(t, err, ErrStartupOrphanDeferred)
+		deferred++
+		require.Less(t, deferred, 12, "the purge repeats a step that cannot end in time")
+	}
+	require.Positive(t, deferred, "the full step was meant to run out of time")
+	require.Greater(t, resume.batch, smallest, "the scan after the slow rows kept their step size")
+	require.False(t, store.StartupOrphanPending(prefix))
+	require.Zero(t, countByPrefix(t, store.db, "nodes", prefix))
+	var edges int
+	require.NoError(t, store.db.QueryRow("SELECT COUNT(*) FROM edges").Scan(&edges))
+	require.Equal(t, live, edges)
+}
+
 func TestStartupOrphanSidecarFrontierCrossesForeignWindows(t *testing.T) {
 	store := openPurgeStore(t)
 	ctx := t.Context()
@@ -157,7 +217,8 @@ func TestStartupOrphanReopensAfterCommittedGraphAndFTSProgress(t *testing.T) {
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, nodes)
-	require.Equal(t, basePurgeNodeChunkSize, fts)
+	require.Positive(t, fts)
+	require.LessOrEqual(t, fts, basePurgeNodeChunkSize)
 	require.NoError(t, store.Close())
 
 	reopened, err := Open(path)
@@ -165,7 +226,7 @@ func TestStartupOrphanReopensAfterCommittedGraphAndFTSProgress(t *testing.T) {
 	t.Cleanup(func() { _ = reopened.Close() })
 	require.True(t, reopened.StartupOrphanPending(prefix))
 	require.Zero(t, countByPrefix(t, reopened.db, "nodes", prefix))
-	require.Equal(t, 1, countByPrefix(t, reopened.db, "symbol_fts", prefix))
+	require.Equal(t, basePurgeNodeChunkSize+1-fts, countByPrefix(t, reopened.db, "symbol_fts", prefix))
 	require.NoError(t, reopened.AdvanceStartupOrphan(ctx, prefix, nil))
 	require.Zero(t, countByPrefix(t, reopened.db, "symbol_fts", prefix))
 	require.False(t, reopened.StartupOrphanPending(prefix))

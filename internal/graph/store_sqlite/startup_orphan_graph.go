@@ -34,7 +34,9 @@ func (s *Store) advanceStartupOrphanGraph(ctx context.Context, prefix string, re
 		if err := s.awaitStartupOrphanWrite(ctx, resume); err != nil {
 			return err
 		}
-		phase, n, done, err := s.advanceStartupOrphanGraphBatch(ctx, prefix, resume)
+		step, sized := resume.sizeStep(ctx)
+		phase, n, done, err := s.advanceStartupOrphanGraphBatch(step, prefix, resume)
+		sized(n, false)
 		if err != nil {
 			return err
 		}
@@ -121,9 +123,11 @@ func (s *Store) advanceStartupOrphanGraphBatch(parent context.Context, prefix st
 		}
 		phase = "incident_edges"
 	} else {
+		// The census covered basePurgeNodeChunkSize nodes; a smaller step takes
+		// the first of them.
 		result, err := countNodeWrite(tx.ExecContext(ctx, `WITH `+startupOrphanGraphTargets+`
 			DELETE FROM nodes WHERE (id, view_gen) IN (SELECT id, view_gen FROM target)`,
-			prefix, basePurgeNodeChunkSize))
+			prefix, startupOrphanStepRows(ctx)))
 		if err != nil {
 			return "", 0, false, err
 		}
@@ -153,7 +157,7 @@ func (s *Store) advanceStartupOrphanGraphBatch(parent context.Context, prefix st
 
 func deleteStartupOrphanIncidentEdges(ctx context.Context, tx *sql.Tx, prefix string, gen int64) (int, error) {
 	for _, query := range startupOrphanIncidentDeletes {
-		result, err := tx.ExecContext(ctx, query, prefix, basePurgeNodeChunkSize, gen, purgeEdgeChunkRows)
+		result, err := tx.ExecContext(ctx, query, prefix, basePurgeNodeChunkSize, gen, sweepBatchFrom(ctx))
 		noteTableRows("edges", result, err)
 		if err != nil {
 			return 0, err
@@ -209,7 +213,7 @@ func (s *Store) advanceStartupOrphanPlaceholderChunk(parent context.Context, pre
 	}
 	var last sql.NullInt64
 	err = tx.QueryRowContext(ctx, `SELECT MAX(id) FROM (`+query+` ORDER BY id LIMIT ?)`,
-		append(args, basePurgeNodeChunkSize)...).Scan(&last)
+		append(args, startupOrphanStepRows(ctx))...).Scan(&last)
 	if err != nil || !last.Valid {
 		return cursor, 0, err == nil, err
 	}

@@ -31,7 +31,9 @@ func (s *Store) resumeStartupOrphanFTS(ctx context.Context, prefix string, resum
 			return err
 		}
 		docids := generationFTSDocidMaps[resume.ftsPass/2]
-		next, n, done, err := s.advanceStartupOrphanFTSChunk(ctx, prefix, docids, resume.ftsPass%2 == 0, resume.ftsScan)
+		step, sized := resume.sizeStep(ctx)
+		next, n, done, err := s.advanceStartupOrphanFTSChunk(step, prefix, docids, resume.ftsPass%2 == 0, resume.ftsScan)
+		sized(n, err == nil && !done)
 		if err != nil {
 			return err
 		}
@@ -132,7 +134,8 @@ func startupOrphanFTSDocids(
 	}
 	// The limit applies before prefix filtering. Even a sparse window with
 	// no matching prefix advances by at most one bounded set of physical rows.
-	rows, err := tx.QueryContext(ctx, query+` ORDER BY `+key+` LIMIT ?`, append(args, basePurgeNodeChunkSize)...)
+	limit := startupOrphanStepRows(ctx)
+	rows, err := tx.QueryContext(ctx, query+` ORDER BY `+key+` LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return cursor, nil, false, err
 	}
@@ -154,7 +157,7 @@ func startupOrphanFTSDocids(
 	if err := rows.Err(); err != nil {
 		return cursor, nil, false, err
 	}
-	return cursor, ids, visited < basePurgeNodeChunkSize || cursor.after == cursor.through, nil
+	return cursor, ids, visited < limit || cursor.after == cursor.through, nil
 }
 
 func deleteStartupOrphanFTSDocids(

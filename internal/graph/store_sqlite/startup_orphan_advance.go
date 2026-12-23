@@ -27,6 +27,33 @@ type StartupOrphanResume struct {
 	sidecar         int
 	sidecarScan     startupOrphanSidecarCursor
 	walEpisode      retirementWALEpisode
+	batch           int // rows the next step may visit; 0 before the first
+}
+
+// sizeStep returns the context of the next step, which carries the rows it may
+// visit, and a function to call with the step's result. Steps are sized like
+// retirement chunks (nextSweepBatch): a step that ran out of time is repeated
+// with half the rows, and fast full steps let the size grow again. A scan
+// passes full while rows are left: it then visited its whole window, whatever
+// it removed.
+func (r *StartupOrphanResume) sizeStep(ctx context.Context) (context.Context, func(removed int, full bool)) {
+	limit := r.batch
+	if limit <= 0 {
+		limit = payloadSweepInitialBatch
+	}
+	started := time.Now()
+	return context.WithValue(ctx, sweepBatchKey{}, limit), func(removed int, full bool) {
+		if full {
+			removed = limit
+		}
+		r.batch = nextSweepBatch(limit, int64(removed), time.Since(started))
+	}
+}
+
+// startupOrphanStepRows is sweepBatchFrom within the row cap of nodes, search
+// documents and scans.
+func startupOrphanStepRows(ctx context.Context) int {
+	return min(sweepBatchFrom(ctx), basePurgeNodeChunkSize)
 }
 
 func (s *Store) AdvanceStartupOrphan(ctx context.Context, prefix string, committed func(string, int)) error {
@@ -59,7 +86,9 @@ func (s *Store) ResumeStartupOrphan(ctx context.Context, prefix string, resume *
 		if err := s.awaitStartupOrphanWrite(ctx, resume); err != nil {
 			return err
 		}
-		next, n, done, err := s.advanceStartupOrphanPlaceholderChunk(ctx, prefix, resume.edgeScan)
+		step, sized := resume.sizeStep(ctx)
+		next, n, done, err := s.advanceStartupOrphanPlaceholderChunk(step, prefix, resume.edgeScan)
+		sized(n, err == nil && !done)
 		if err != nil {
 			return err
 		}
@@ -81,7 +110,9 @@ func (s *Store) ResumeStartupOrphan(ctx context.Context, prefix string, resume *
 		if err := s.awaitStartupOrphanWrite(ctx, resume); err != nil {
 			return err
 		}
-		next, n, done, err := s.advanceStartupOrphanSidecar(ctx, prefix, table, resume.sidecarScan)
+		step, sized := resume.sizeStep(ctx)
+		next, n, done, err := s.advanceStartupOrphanSidecar(step, prefix, table, resume.sidecarScan)
+		sized(n, err == nil && !done)
 		if err != nil {
 			return err
 		}
@@ -221,8 +252,9 @@ func (s *Store) advanceStartupOrphanSidecar(parent context.Context, prefix, tabl
 		where += " AND " + key + " > " + bind
 		args = append(args, cursor.after...)
 	}
+	limit := startupOrphanStepRows(ctx)
 	rows, err := tx.QueryContext(ctx, `SELECT `+list+` FROM `+table+` NOT INDEXED WHERE `+where+
-		` ORDER BY `+list+` LIMIT ?`, append(args, basePurgeNodeChunkSize)...)
+		` ORDER BY `+list+` LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return cursor, 0, false, err
 	}
@@ -262,7 +294,7 @@ func (s *Store) advanceStartupOrphanSidecar(parent context.Context, prefix, tabl
 		s.noteRepositoryPurgeCommitLocked(prefix, false, true)
 	}
 	cursor.after = last
-	return cursor, int(affected), visited < basePurgeNodeChunkSize, nil
+	return cursor, int(affected), visited < limit, nil
 }
 
 func startupOrphanKeyDestination(size int) ([]any, []any) {

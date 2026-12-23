@@ -80,14 +80,17 @@ func TestStartupOrphanGraphResidueDeletesMultipleNonBaseNodeBatches(t *testing.T
 	SELECT 'gone/' || i, 9, 'function', 'A', 'gone/a.go', 'gone' FROM seq`, total)
 	require.NoError(t, err)
 	require.NoError(t, store.ClaimStartupOrphan(ctx, prefix))
-	var batches []int
+	batches, deleted := 0, 0
 	require.NoError(t, store.AdvanceStartupOrphan(ctx, prefix, func(phase string, n int) {
 		if phase == "residual_nodes" {
 			require.True(t, store.StartupOrphanPending(prefix))
-			batches = append(batches, n)
+			require.LessOrEqual(t, n, basePurgeNodeChunkSize)
+			batches++
+			deleted += n
 		}
 	}))
-	require.Equal(t, []int{basePurgeNodeChunkSize, basePurgeNodeChunkSize, 1}, batches)
+	require.Greater(t, batches, 2)
+	require.Equal(t, total, deleted)
 	require.Zero(t, countByPrefix(t, store.db, "nodes", prefix))
 	require.False(t, store.StartupOrphanPending(prefix))
 }
