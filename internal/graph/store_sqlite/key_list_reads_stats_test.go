@@ -228,6 +228,8 @@ func TestKeyListReadsAndNameLookupsSeekUnderEveryStatisticsState(t *testing.T) {
 			forbidden = walks
 		}
 		requireNameLookupPlansSeek(t, s, state.name, names)
+		evict := planOfUnbound(t, s, evictEdgesSQL("to_key", `SELECT id FROM nodes WHERE file_path = ? AND view_gen = ?`, ` AND view_gen = ?`))
+		require.Contains(t, evict, "edges_by_to (view_gen=? AND to_key=?)", "eviction under %s", state.name)
 		for _, r := range readsFor(keyListKeys(2000, si+1)) {
 			mu.Lock()
 			seen = seen[:0]
@@ -244,8 +246,8 @@ func TestKeyListReadsAndNameLookupsSeekUnderEveryStatisticsState(t *testing.T) {
 				plan := planOfUnbound(t, s, q)
 				t.Logf("%-38s %-30s %s", state.name, r.name, plan)
 				unwanted := forbidden
-				if r.name == "file summary" {
-					unwanted = walks // it names its indexes, whatever the statistics say
+				if r.name == "file summary" || r.name == "GetInEdgeIdentitiesByNodeIDs" {
+					unwanted = walks // these name their indexes, whatever the statistics say
 				}
 				for _, bad := range unwanted {
 					require.NotContains(t, plan, bad, "%s under %s: %s", r.name, state.name, q)

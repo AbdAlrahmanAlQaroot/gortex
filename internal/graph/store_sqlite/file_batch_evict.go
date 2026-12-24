@@ -393,7 +393,7 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 		if replacing && column == "from_key" {
 			continue
 		}
-		query, args := `DELETE FROM edges WHERE `+column+` IN (`+scopedKeys+`)`+edgeScope, edgeArgs
+		query, args := evictEdgesSQL(column, scopedNodes, edgeScope), edgeArgs
 		if column == "to_key" && keepJSON != "" {
 			// A kept edge's source survives, so only the incoming delete
 			// could reach it.
@@ -409,7 +409,9 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 			query += ` AND from_key NOT IN (` + scopedKeys + `)`
 			args = append(append([]any(nil), args...), nodeArgs...)
 		}
-		result, err := countEdgeWrite(tx.ExecContext(ctx, query, args...))
+		result, err := readIndexed(query, func(query string) (sql.Result, error) {
+			return countEdgeWrite(tx.ExecContext(ctx, query, args...))
+		})
 		if err != nil {
 			return done, err
 		}
@@ -456,6 +458,18 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 		done.receipt = receiptDelta
 	}
 	return done, nil
+}
+
+// evictEdgesSQL deletes the edges whose source or target (column) is one of the
+// nodes scopedNodes selects. Within one generation it names the index over the
+// targets, so that numbers measured in a small store cannot make SQLite walk a
+// large generation instead. readIndexed runs it: a cold bulk window drops the index.
+func evictEdgesSQL(column, scopedNodes, edgeScope string) string {
+	hint := ``
+	if column == edgesOfTarget.column && edgeScope != "" {
+		hint = ` INDEXED BY ` + edgesOfTarget.index
+	}
+	return `DELETE FROM edges` + hint + ` WHERE ` + column + ` IN (SELECT key FROM symbol_ids WHERE text IN (` + scopedNodes + `))` + edgeScope
 }
 
 // finishEvictionLocked publishes a committed eviction. Callers hold writeMu.

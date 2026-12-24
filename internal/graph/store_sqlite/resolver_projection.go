@@ -466,9 +466,7 @@ func (s *Store) GetInEdgeIdentitiesByNodeIDsContext(ctx context.Context, ids []s
 	for start := 0; start < len(uniq); start += lookupChunkSize {
 		end := minInt(start+lookupChunkSize, len(uniq))
 		chunk := uniq[start:end]
-		query := `SELECT ` + edgeIdentityTexts + ` FROM edges WHERE to_key IN ` +
-			symbolKeysSQL(len(chunk)) + ` AND view_gen = ?`
-		rows, err := s.db.QueryContext(ctx, query, append(toAnyArgs(chunk), s.viewGen)...)
+		rows, err := queryEdgesOf(ctx, s.db, s.newEdgeReader(), edgeIdentityTexts, edgesOfTarget, chunk, ``, s.viewGen)
 		if err != nil {
 			return out, err
 		}

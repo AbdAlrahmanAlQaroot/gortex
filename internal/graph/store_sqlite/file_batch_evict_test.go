@@ -45,6 +45,36 @@ func TestEvictFilesRemovesOnlyRequestedFilesInOneMutation(t *testing.T) {
 	}
 }
 
+// A cold bulk window drops edges_by_to, which the eviction and the read of
+// incoming edges name.
+func TestEvictFilesAndIncomingEdgesWithoutTheTargetIndex(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "evict-no-index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.AddBatch([]*graph.Node{
+		{ID: "a", Kind: graph.KindFunction, Name: "a", FilePath: "a.go"},
+		{ID: "b", Kind: graph.KindFunction, Name: "b", FilePath: "b.go"},
+		{ID: "c", Kind: graph.KindFunction, Name: "c", FilePath: "c.go"},
+	}, []*graph.Edge{
+		{From: "b", To: "a", Kind: graph.EdgeCalls},
+		{From: "b", To: "c", Kind: graph.EdgeCalls},
+	})
+	if _, err := store.writerDB.Exec(`DROP INDEX edges_by_to`); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.GetInEdgeIdentitiesByNodeIDs([]string{"a"})["a"]; len(got) != 1 || got[0].From != "b" {
+		t.Fatalf("incoming edges of a = %v, want the one from b", got)
+	}
+	if nodes, edges := store.EvictFiles([]string{"a.go"}); nodes != 1 || edges != 1 {
+		t.Fatalf("EvictFiles removed nodes=%d edges=%d, want 1/1", nodes, edges)
+	}
+	if got := store.GetOutEdges("b"); len(got) != 1 || got[0].To != "c" {
+		t.Fatalf("edges left from b = %v, want the one to c", got)
+	}
+}
+
 func TestBatchDeleteSymbolFTSUsesOwnershipSidecarAndPreservesSiblings(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "batch-fts-delete.sqlite"))
 	if err != nil {
