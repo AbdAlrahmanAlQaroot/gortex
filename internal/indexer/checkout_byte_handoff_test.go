@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -539,6 +540,45 @@ func TestByteMutationHoldResumesAfterTheEnrichmentAndEndsWithTheBuild(t *testing
 	require.NoError(t, ctx.Err(), "the last steps of the build are held again")
 	require.ErrorIs(t, holdByteMutation(ctx, false), context.Canceled)
 	require.ErrorIs(t, context.Cause(ctx), errByteMutationHandoff)
+}
+
+// A save that meets the build of a commit layer stops it, but never two in a
+// row: the next one is published, also when it is for a newer commit.
+func TestByteMutationStopsNoTwoCommitBuildsInARow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		commits []bool
+	}{
+		{"one commit", []bool{true, false, true, false}},
+		{"a commit after every save", []bool{true, true, true, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c, l := newCheckoutMutationFixture(t)
+			met := 0
+			c.builder.commitStageReached = func(_ context.Context, stage commitBuildStage) {
+				if stage == commitStagePassDone {
+					met++
+					_, _ = c.acquirePhysicalDemand()
+					c.decrementByteDemand()
+				}
+			}
+			for i, commit := range tc.commits {
+				if commit {
+					name := fmt.Sprintf("commit%d.go", i)
+					builderWriteFile(t, f.worktree, name, fmt.Sprintf("package fixture\n\nfunc Commit%d() {}\n", i))
+					builderGit(t, f.worktree, "add", name)
+					builderGit(t, f.worktree, "commit", "-m", name)
+				}
+				_, err := l.RequestBoundCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+				require.NoError(t, err)
+				before := f.route().CommitGenerationID
+				met = 0
+				c.cycle(t.Context())
+				require.Positive(t, met, "a save meets build %d", i+1)
+				require.Equal(t, i%2 == 1, f.route().CommitGenerationID != before, "build %d is published", i+1)
+			}
+		})
+	}
 }
 
 func TestByteMutationPreemptsOwnGateQueueWithoutTakingOtherCheckoutLane(t *testing.T) {

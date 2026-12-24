@@ -16,7 +16,7 @@ type byteMutationAttempt struct {
 	cancel    context.CancelCauseFunc
 	committed bool
 	stopped   bool
-	// held: a pass runs that does not notice a cancellation (holdByteMutation).
+	// held: the build runs on although a mutation waits (holdByteMutation).
 	// wanted: a mutation waits for this attempt.
 	held, wanted bool
 	done         chan struct{}
