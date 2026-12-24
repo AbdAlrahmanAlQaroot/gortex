@@ -370,6 +370,7 @@ func TestWALBulkPressureResetsDuringWriteStorm(t *testing.T) {
 					cause := walReclaimInterruption(res.attempt.reclaimInterruption.Load())
 					require.Contains(t, []walReclaimInterruption{walReclaimWriterParked, walReclaimWriteIntent}, cause, "no edit ended the attempt: %s", res.reason)
 					require.GreaterOrEqual(t, res.writerSpent, s.walPressureHold()/2, "the attempt spent the cooldown: %s", res.reason)
+					t.Logf("an edit ended the attempt after %s of writer time", res.writerSpent)
 					s.walReclaim.cycle.lastLeaseOverride.Store(0)
 				}
 				write()
