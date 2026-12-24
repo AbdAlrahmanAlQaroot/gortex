@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -93,4 +94,31 @@ func TestEditingContextSnapshotLimitAndRevisionRefusal(t *testing.T) {
 		return nil
 	})
 	require.ErrorIs(t, err, graph.ErrContractProjectionStale, "a mutation across the snapshot must refuse publication")
+}
+
+func TestEditingContextEdgesKeepTheirOrder(t *testing.T) {
+	s := newTestProjectionStore(t)
+	var nodes []*graph.Node
+	for _, id := range []string{"a.go::x", "a.go::y", "b.go::f"} {
+		nodes = append(nodes, &graph.Node{ID: id, Kind: graph.KindFunction, FilePath: id[:4]})
+	}
+	// Written so that neither the row order nor the order of the targets is the
+	// one a summary shows: by line, then by kind.
+	s.AddBatch(nodes, []*graph.Edge{
+		{From: "b.go::f", To: "a.go::x", Kind: graph.EdgeReferences, FilePath: "b.go", Line: 30},
+		{From: "b.go::f", To: "a.go::x", Kind: graph.EdgeCalls, FilePath: "b.go", Line: 20},
+		{From: "b.go::f", To: "a.go::y", Kind: graph.EdgeReferences, FilePath: "b.go", Line: 10},
+		{From: "b.go::f", To: "a.go::y", Kind: graph.EdgeCalls, FilePath: "b.go", Line: 10},
+	})
+	show := func(edges []*graph.Edge) (out []string) {
+		for _, e := range edges {
+			out = append(out, fmt.Sprintf("%s %s %d", e.Kind, e.To, e.Line))
+		}
+		return out
+	}
+	require.NoError(t, s.WithFileEditingContextReader(t.Context(), func(_ context.Context, r graph.FileEditingContextRows) error {
+		require.Equal(t, []string{"calls a.go::y 10", "references a.go::y 10", "calls a.go::x 20", "references a.go::x 30"}, show(r.GetOutEdges("b.go::f")))
+		require.Equal(t, []string{"calls a.go::x 20", "references a.go::x 30"}, show(r.GetInEdgesByNodeIDs([]string{"a.go::x"})["a.go::x"]))
+		return nil
+	}))
 }
