@@ -365,8 +365,10 @@ func TestWALBulkPressureResetsDuringWriteStorm(t *testing.T) {
 			}
 			if res.outcome != walReclaimReset {
 				if !s.leaseOverrideDue(time.Now()) {
-					// A busy machine can take so long to end the attempt that it
-					// spends the cooldown. One that ended early must not.
+					// On a busy machine an edit can take so long to end the attempt
+					// that it spends the cooldown. One that ended early must not.
+					cause := walReclaimInterruption(res.attempt.reclaimInterruption.Load())
+					require.Contains(t, []walReclaimInterruption{walReclaimWriterParked, walReclaimWriteIntent}, cause, "no edit ended the attempt: %s", res.reason)
 					require.GreaterOrEqual(t, res.writerSpent, s.walPressureHold()/2, "the attempt spent the cooldown: %s", res.reason)
 					s.walReclaim.cycle.lastLeaseOverride.Store(0)
 				}
