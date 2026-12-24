@@ -5041,18 +5041,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// Flush the chunk to disk through the same explicit caps as the
 			// admitted whole-repository shadow. Node and edge buffers never
 			// overlap, and compact sidecars drain independently afterwards.
-			bl.BeginBulkLoad()
-			const (
-				streamPersistRows  = 8192
-				streamPersistBytes = 16 << 20
-			)
-			for nodes := range chunkShadow.DrainNodeBatches(streamPersistRows, streamPersistBytes) {
-				streamingDisk.AddBatch(nodes, nil)
-			}
-			for edges := range chunkShadow.DrainEdgeBatches(streamPersistRows, streamPersistBytes) {
-				streamingDisk.AddBatch(nil, edges)
-			}
-			if err := bl.FlushBulk(); err != nil {
+			if err := idx.flushStreamingChunk(bl, chunkShadow, streamingDisk); err != nil {
 				return nil, fmt.Errorf("indexer: streaming-flush chunk %d..%d: %w", chunkStart, chunkEnd, err)
 			}
 			if err := persistShadowCompactSidecarChunk(
@@ -5967,6 +5956,7 @@ func (idx *Indexer) indexFile(
 		idx.noteStdlibStubCandidates(nil, graphPath, legacyPath)
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
+			evictDetachedRecordedEdges(idx.graph, []string{graphPath})
 		} else {
 			idx.evictFileIdentities([]string{graphPath}, legacyIDs, []string{legacyPath})
 		}
@@ -11248,10 +11238,13 @@ func (idx *Indexer) extractOneModuleManifestSource(
 	if ownPathFromSrc != nil {
 		ownModulePath = ownPathFromSrc(src)
 	}
-	// Scope the walk to this repo's own import nodes. The unscoped
-	// An unscoped import walk is O(R · N) under a warmup loop across
-	// hundreds of repos. The per-repo byRepo bucket
-	// keeps this O(repo size).
+	modules.LinkImportsIn(idx.graph, idx.repoImportNodes(), specs, ownModulePath)
+}
+
+// repoImportNodes returns this repo's own import nodes. An unscoped import
+// walk is O(R · N) under a warmup loop across hundreds of repos; the per-repo
+// byRepo bucket keeps this O(repo size).
+func (idx *Indexer) repoImportNodes() []*graph.Node {
 	importIDs := graph.ReadRepoNodeIDsByKinds(
 		idx.graph, []string{idx.repoPrefix}, []graph.NodeKind{graph.KindImport},
 	)
@@ -11262,7 +11255,7 @@ func (idx *Indexer) extractOneModuleManifestSource(
 			importNodes = append(importNodes, node)
 		}
 	}
-	modules.LinkImportsIn(idx.graph, importNodes, specs, ownModulePath)
+	return importNodes
 }
 
 // encodeComposerAutoloadRoots flattens the PSR-4 / PSR-0 map into the
@@ -11428,6 +11421,15 @@ func (idx *Indexer) extractGoModContracts(reg *contracts.Registry) {
 	found := goModExtractor.Extract(goModFilePath, goModSrc, nil, nil)
 	reg.AddAllScoped(found, idx.repoPrefix, idx.workspaceID, idx.projectID)
 
+	idx.seedDependencyEntries(found)
+	if manifest != nil {
+		manifest.dependencyDone = true
+	}
+}
+
+// seedDependencyEntries writes the minimal node of every dependency in found
+// that the graph does not hold yet.
+func (idx *Indexer) seedDependencyEntries(found []contracts.Contract) {
 	dependencyIDs := make([]string, 0, len(found))
 	for i := range found {
 		if found[i].Type == contracts.ContractDependency {
@@ -11446,20 +11448,19 @@ func (idx *Indexer) extractGoModContracts(reg *contracts.Registry) {
 			continue
 		}
 		nodes = append(nodes, &graph.Node{
-			ID:         c.ID,
-			Kind:       graph.KindContract,
-			Name:       c.ID,
-			FilePath:   c.FilePath,
-			Language:   "contract",
-			RepoPrefix: idx.repoPrefix,
-			Meta:       map[string]any{"type": string(c.Type), "role": string(c.Role)},
+			ID:          c.ID,
+			Kind:        graph.KindContract,
+			Name:        c.ID,
+			FilePath:    c.FilePath,
+			Language:    "contract",
+			RepoPrefix:  idx.repoPrefix,
+			WorkspaceID: idx.workspaceID,
+			ProjectID:   idx.projectID,
+			Meta:        map[string]any{"type": string(c.Type), "role": string(c.Role)},
 		})
 	}
 	if len(nodes) > 0 {
 		idx.graph.AddBatch(nodes, nil)
-	}
-	if manifest != nil {
-		manifest.dependencyDone = true
 	}
 }
 
