@@ -1,0 +1,661 @@
+#!/bin/bash
+# Do two versions give the same answers? Each indexes the same project with default settings in its own empty home folder and
+# gets the same questions in an MCP session with the default tools. Reported is what v0.64.14 lists and the version below this
+# branch's own commit does not. The stores are only read to find the cause of a difference.
+set -uo pipefail
+PLAN=("zap" )   # the projects of each machine
+PROJECTS=${PROJECTS:-${PLAN[$((${PART:-1} - 1))]}}
+fail() { echo "RESULT BAD $1"; exit 1; }
+step() { echo "== $(date '+%T') $*"; }
+echo "PROCESSOR $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -1), $(nproc) processors"
+U=/mnt/up   # short, because the path of a socket must fit into 108 characters
+[ "$(df --output=avail / | tail -1)" -gt "$(df --output=avail /mnt 2>/dev/null | tail -1 || echo 0)" ] && U=/up
+sudo mkdir -p $U && sudo chown "$(id -u)" $U || fail "no work folder"
+export UPW=$U UP_GOBIN; UP_GOBIN=$(dirname "$(command -v go)")
+mkdir -p $U/bin/new $U/bin/v0.64.14 $U/src $U/dl
+
+NEW=$(git rev-parse 'HEAD^'); echo "commit under test: $NEW $(git log -1 --format=%s "$NEW" | cut -c1-90)"
+step "build the new version"
+go build -ldflags "-s -w -X main.version=0.64.15 -X main.commit=$(git rev-parse --short "$NEW")" -o $U/bin/new/gortex ./cmd/gortex/ 2>$U/build.txt || { tail -5 $U/build.txt; fail "the build failed"; }
+for f in gortex_linux_amd64.tar.gz checksums.txt; do curl -fsSL --retry 5 --retry-all-errors -o $U/dl/$f "https://github.com/zzet/gortex/releases/download/v0.64.14/$f" || fail "no download of v0.64.14"; done
+(cd $U/dl && grep -E ' \*?gortex_linux_amd64.tar.gz$' checksums.txt | sha256sum -c -) || fail "wrong checksum"
+tar -xzf $U/dl/gortex_linux_amd64.tar.gz -C $U/dl && cp "$(find $U/dl -type f -name gortex | head -1)" $U/bin/v0.64.14/gortex || fail "no program in the file"
+echo "language servers in the search path: $(PATH=$UP_GOBIN:/usr/local/bin:/usr/bin:/bin; for s in gopls clangd tsserver typescript-language-server pyright pyright-langserver pylsp rust-analyzer jdtls solargraph ruby-lsp intelephense csharp-ls OmniSharp; do command -v $s; done | tr '\n' ' ')"
+
+address() {   # <project>: repository and commit
+  case $1 in
+    zap) echo uber-go/zap 5b81b37b81b8e2ed447a6f57991e372ee4fa5c8f ;;
+    caddy) echo caddyserver/caddy 0d98caea58f794f88e709b1bef2880996a471bca ;;
+    vue) echo vuejs/core cb2be66e95121a26a3ed27eda0810cd397b95ac5 ;;
+    sqlalchemy) echo sqlalchemy/sqlalchemy ee6b3f96209770b7f491e0d87604255829d666c9 ;;
+    commons-lang) echo apache/commons-lang 9f8fbc028f3d2b85c851fd1f194331cbe2eb0bd2 ;;
+    newtonsoft) echo JamesNK/Newtonsoft.Json 52fa3aef1f2cadcd3a3f874251eddc98d3efbbaa ;;
+    redis) echo redis/redis 048c952b2e2625af56ed152431a18556804a322d ;;
+    fmt) echo fmtlib/fmt 208219daff58f2a7438f6931cc2ddc358acf33ef ;;
+    tokio) echo tokio-rs/tokio dd77de25ced8055364479293555b3f9d306463b9 ;;
+    composer) echo composer/composer d188823570c1b64623d06a411133076d1ddf38d1 ;;
+    rubocop) echo rubocop/rubocop cf640b13c8f29faf22ae0ee6f01abac38805f0f5 ;;
+    *) return 1 ;;
+  esac
+}
+
+cat > $U/ask.py <<'END'
+import base64, collections, difflib, gzip, json, os, pathlib, queue, random, re, shutil, sqlite3, subprocess, sys, threading, time, traceback
+P, Counter = pathlib.Path, collections.Counter
+W = P(os.environ.get('UPW', '.'))
+SRC, BIN = W / 'src', W / 'bin'
+SEED, OLD, NEW = 20261224, 'v0.64.14', 'new'
+SYSPATH = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+ONLY = {'redis': 'src/'}   # where the symbols of a project are drawn from
+BAD = []
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def check(ok, what):
+    say('RESULT', 'ok ' if ok else 'BAD', what)
+    if not ok:
+        BAD.append(what)
+    return ok
+
+
+# ---------------------------------------------------------------- one version in its own home folder
+
+class Home:
+    def __init__(self, version, repo):
+        self.v, self.repo, self.d = version, repo, W / f'{version[:3]}-{repo}'
+        shutil.rmtree(self.d, ignore_errors=True)
+        self.home, self.path = self.d / 'h', self.d / repo
+        for p in (self.home / 'bin', self.d / 'tmp'):
+            p.mkdir(parents=True)
+        shutil.copy2(BIN / version / 'gortex', self.home / 'bin' / 'gortex')
+        subprocess.run(['cp', '-a', str(SRC / repo), str(self.path)], check=True)
+        self.env = {'HOME': str(self.home), 'USER': 'user', 'LOGNAME': 'user', 'LANG': 'C.UTF-8', 'SHELL': '/bin/bash', 'TERM': 'dumb', 'TMPDIR': str(self.d / 'tmp'),
+                    'PATH': ':'.join([str(self.home / 'bin'), os.environ.get('UP_GOBIN', ''), SYSPATH]), 'GOMODCACHE': str(W / 'gomod'), 'GOCACHE': str(W / f'gocache-{version[:3]}'), 'GOPATH': str(W / 'gopath'), 'GOTOOLCHAIN': 'local'}
+        self.pid = None
+
+    def run(self, *a, timeout=300):
+        with open(self.d / 'tmp/out', 'w+') as o, open(self.d / 'tmp/err', 'w+') as e:   # files, because a daemon could keep a pipe open
+            try:
+                rc = subprocess.run(['gortex', *a], cwd=self.path, env=self.env, executable=str(self.home / 'bin/gortex'), stdin=subprocess.DEVNULL, stdout=o, stderr=e, timeout=timeout).returncode
+            except subprocess.TimeoutExpired:
+                rc = -9
+            o.seek(0), e.seek(0)
+            return rc, o.read(), e.read()
+
+    def up(self):
+        rc, out, err = self.run('daemon', 'start', '--detach', timeout=900)
+        if rc:
+            sys.exit(f'RESULT BAD {self.v}: the daemon did not start: {(out + err)[-400:]}')
+        for p in P('/proc').iterdir():
+            if p.name.isdigit():
+                try:
+                    if (p / 'cmdline').read_bytes().split(b'\0')[1:3] == [b'daemon', b'start'] and f'HOME={self.home}'.encode() in (p / 'environ').read_bytes().split(b'\0'):
+                        self.pid = int(p.name)
+                except OSError:
+                    pass
+        t = time.time()
+        while True:
+            rc, out, err = self.run('track', str(self.path), timeout=1800)
+            if not rc:
+                break
+            if time.time() - t > 180:
+                sys.exit(f'RESULT BAD {self.v}: {self.repo} is not tracked: {(out + err)[-400:]}')
+            time.sleep(1)
+        return round(time.time() - t, 1)
+
+    def cpu(self):
+        try:
+            return sum(map(int, P(f'/proc/{self.pid}/stat').read_text().rsplit(')', 1)[1].split()[11:15])) / os.sysconf('SC_CLK_TCK')
+        except (OSError, IndexError):
+            return 0
+
+    def settle(self, limit=1500, hold=15):
+        """wait until status and repos name no open work and the daemon has been calm for a while"""
+        begin, calm, used, wall, row, open_work = time.time(), None, self.cpu(), time.time(), {}, []
+        while time.time() - begin < limit:
+            time.sleep(2.5)
+            open_work = []
+
+            def walk(o, path):
+                if isinstance(o, dict):
+                    for k, v in o.items():
+                        if v and k in ('relations_pending', 'loading', 'rebuild_phase', 'restamp_state', 'work_outstanding'):
+                            open_work.append(f'{path}.{k}={json.dumps(v)[:90]}')
+                        walk(v, f'{path}.{k}')
+                elif isinstance(o, list):
+                    for v in o:
+                        walk(v, path)
+            try:
+                s = json.loads(self.run('daemon', 'status', '--format', 'json')[1])
+                walk(s, 'status'), walk(json.loads(self.run('repos', '--json')[1]), 'repos')
+                open_work += [k for k in ('ready', 'enrichment_complete') if not s.get(k)]
+                row = next((r for r in s.get('tracked_repos') or [] if P(r['path']).name == self.repo), {})
+                if not row.get('files'):
+                    open_work.append('no files yet')
+            except ValueError as x:
+                open_work.append(str(x))
+            now, t = self.cpu(), time.time()
+            if (now - used) / (t - wall) > .25:
+                open_work.append(f'processor {(now - used) / (t - wall):.0%}')
+            used, wall = now, t
+            calm = None if open_work else calm or time.time()
+            if calm and time.time() - calm > hold:
+                return round(calm - begin, 1), row
+        check(False, f'{self.v} {self.repo}: not ready after {limit} s: {open_work[:4]}')
+        return None, row
+
+    def stop(self):
+        self.run('daemon', 'stop')
+        time.sleep(3)
+
+    def store(self):
+        c = sqlite3.connect(f'file:{self.home}/.gortex/store/store.sqlite?mode=ro', uri=True, timeout=120)
+        for n, key in (('gortex_path_exact', str), ('gortex_path_folded', str.lower)):
+            c.create_collation(n, lambda a, b, key=key: (key(a) > key(b)) - (key(a) < key(b)))
+        self.main = {t: ' AND view_gen = 0' if 'view_gen' in [r[1] for r in c.execute(f'PRAGMA table_xinfo({t})')] else '' for t in ('nodes', 'edges')}
+        return c
+
+
+class Mcp:
+    """a small MCP client over `gortex mcp` with the default tools; an unknown client gets its answers as JSON"""
+
+    def __init__(self, home):
+        self.h, self.n, self.q, self.shapes, self.unplaced = home, 0, queue.Queue(), {}, set()
+        self.p = subprocess.Popen(['bash', '-c', 'gortex mcp; exit $?'], cwd=home.path, env=home.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(home.d / 'tmp/mcp.err', 'w'), text=True, bufsize=1)
+        threading.Thread(target=lambda: [self.q.put(l) for l in self.p.stdout], daemon=True).start()
+        self.ask('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'same-questions', 'version': '1.0'}})
+        self.send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+        self.tools = sorted(t['name'] for t in (self.ask('tools/list', {}).get('result') or {}).get('tools', []))
+
+    def send(self, o):
+        self.p.stdin.write(json.dumps(o) + '\n')
+        self.p.stdin.flush()
+
+    def ask(self, method, params, timeout=180):
+        self.n += 1
+        self.send({'jsonrpc': '2.0', 'id': self.n, 'method': method, 'params': params})
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                m = json.loads(self.q.get(timeout=1))
+            except (queue.Empty, ValueError):
+                if self.p.poll() is not None:
+                    break
+                continue
+            if m.get('id') == self.n:
+                return m
+        return {'error': {'message': 'no answer in time', 'exit': self.p.poll()}}
+
+    def tool(self, name, args):
+        """(why it was refused or None, the answer)"""
+        m = self.ask('tools/call', {'name': name, 'arguments': args})
+        if 'error' in m:
+            return 'error: ' + str(m['error'].get('message'))[:160], None
+        r = m.get('result') or {}
+        text = [c.get('text', '') for c in r.get('content') or [] if c.get('type') == 'text']
+        for t in text:
+            try:
+                o = json.loads(t)
+            except ValueError:
+                continue
+            if isinstance(o, (dict, list)):
+                if r.get('isError') or isinstance(o, dict) and o.get('error_code'):
+                    return f"refused: {o.get('error_code') if isinstance(o, dict) else ''} {re.sub(r'[0-9]+', 'N', str(o.get('message') if isinstance(o, dict) else o))[:120]}", None
+                return None, o
+        if r.get('isError'):
+            return 'refused: ' + ' '.join(text)[:160], None
+        return (None, r['structuredContent']) if r.get('structuredContent') is not None else ('no JSON: ' + ' '.join(text)[:160], None)
+
+    def shape(self, domain, op):
+        """{field: the container it belongs to}, as this version's own schema says"""
+        if (domain, op) not in self.shapes:
+            why, o = self.tool('capabilities', {'domain': domain, 'operation': op, 'detail': 'schema'})
+            found = []
+
+            def walk(o):
+                if isinstance(o, dict):
+                    if isinstance(o.get('input_schema'), dict):
+                        found.append(o)
+                    for v in o.values():
+                        walk(v)
+                elif isinstance(o, list):
+                    for v in o:
+                        walk(v)
+            walk(o)
+            props = (found[0]['input_schema'].get('properties') or {}) if found else {}
+            self.shapes[domain, op] = {f: c for c in ('output', 'options', 'arguments', 'source', 'context') for f in (props.get(c) or {}).get('properties') or {}}
+            say(f'  {self.h.v} {domain}.{op}:', f'takes {sorted(props)}; shape {json.dumps(found[0].get("request_shape"))[:200]}' if found else f'no schema: {why or str(o)[:200]}')
+        return self.shapes[domain, op]
+
+    def question(self, domain, op, target=None, query=None, **fields):
+        a = {'kind' if domain == 'analyze' else 'operation': op}
+        if target:
+            a['target'] = target
+        if query:
+            a['query'] = query
+        for f, v in fields.items():
+            c = self.shape(domain, op).get(f)
+            if c:
+                a.setdefault(c, {})[f] = v
+            else:
+                self.unplaced.add(f'{domain}.{op}: {f}')
+        return self.tool(domain, a)
+
+
+# ---------------------------------------------------------------- what an answer says, as sets
+
+class Reader:
+    def __init__(self, repo, root):
+        self.repo, self.root = repo, str(root)
+
+    def path(self, f):
+        f = str(f or '')
+        f = f[len(self.root) + 1:] if f.startswith(self.root + '/') else f
+        return f[len(self.repo) + 1:] if f.startswith(self.repo + '/') else f
+
+    def dicts(self, o):
+        if isinstance(o, dict):
+            yield o
+            for v in o.values():
+                yield from self.dicts(v)
+        elif isinstance(o, list):
+            for v in o:
+                yield from self.dicts(v)
+
+    def links(self, o):
+        out = {}
+        for d in self.dicts(o):
+            f, t = d.get('from') or d.get('from_id'), d.get('to') or d.get('to_id')
+            if isinstance(f, str) and isinstance(t, str):
+                out[f, t, self.path(d.get('file_path') or d.get('file')), int(d.get('line') or d.get('start_line') or 0), str(d.get('kind') or '')] = str(d.get('origin') or '-')
+        return out
+
+    def ids(self, o):
+        return [d['id'] for d in self.dicts(o) if isinstance(d.get('id'), str) and ('::' in d['id'] or '/' in d['id'])]
+
+    def places(self, o):
+        return {(self.path(f), int(l)) for d in self.dicts(o) if (f := d.get('path') or d.get('file_path') or d.get('file')) and (l := d.get('line') or d.get('start_line'))}
+
+    def symbols(self, o):
+        return {(str(d.get('name')), str(d.get('kind')), int(d.get('start_line') or d.get('line') or 0)) for d in self.dicts(o) if d.get('name') and d.get('kind')}
+
+    def tests(self, o):
+        rows = o.get('test_targets') if isinstance(o, dict) else None
+        out = set()
+        for r in rows or []:
+            if isinstance(r, dict):
+                f = self.path(r.get('file') or r.get('file_path') or r.get('path') or r.get('test_file'))
+                names = next((v for v in r.values() if isinstance(v, list)), None)
+                out |= {(f, str(n.get('name') or n.get('id') if isinstance(n, dict) else n)) for n in names} if names else {(f, str(r.get('name') or r.get('id') or ''))}
+            else:
+                out.add((self.path(r), ''))
+        return out
+
+
+def cut_marks(o):
+    """does the answer say that it is cut"""
+    return sorted(k for k, v in o.items() if v and 'trunc' in k and not k.startswith('_original')) if isinstance(o, dict) else []
+
+
+KINDS = {   # question: (tool, operation, fields)
+    'search': ('search', 'symbols', {'limit': 10}),
+    'usages': ('relations', 'usages', {'limit': 0}),
+    'callers': ('relations', 'callers', {'limit': 20000}),
+    'callees': ('trace', 'call_chain', {'limit': 20000}),
+    'dependents': ('relations', 'dependents', {'limit': 20000}),
+    'impact': ('change', 'impact', {'limit': 20000}),
+    'source': ('read', 'source', {}),
+    'outline': ('read', 'summary', {}),
+}
+LINKS = ('usages', 'callers', 'callees', 'dependents')
+
+
+def ask_all(m, r, plan, again=False):
+    """{(question, about what): (why refused, set, marks, rows with their origin)} and the time of each question"""
+    out, ms = {}, collections.defaultdict(list)
+
+    def put(kind, about, domain, op, read, target=None, query=None, **fields):
+        t = time.time()
+        why, o = m.question(domain, op, target, query, **fields)
+        ms[kind].append((time.time() - t) * 1000)
+        if kind not in SHOWN[m.h.v] and not why:
+            SHOWN[m.h.v].add(kind)
+            say(f'  {m.h.v} {kind}: fields {sorted(o) if isinstance(o, dict) else type(o).__name__}; begins {json.dumps(o)[:330]}')
+        got = None if why else read(o)
+        out[kind, about] = (why, got if got is None or isinstance(got, (set, str, list)) else set(got), [] if why else cut_marks(o), got if isinstance(got, dict) else {},
+                            {} if why or not isinstance(o, dict) else {k: o[k] for k in ('heuristic_suppressed', 'text_matched_suppressed', 'name_only_candidates', 'caveat', 'total_edges', 'total_affected') if o.get(k)})
+
+    for s in plan['symbols'][::5] if again else plan['symbols']:
+        for kind, (domain, op, fields) in KINDS.items():
+            if kind == 'search':
+                put(kind, s['id'], domain, op, lambda o: r.ids(o)[:10], query=s['name'], **fields)
+            elif kind == 'source':
+                put(kind, s['id'], domain, op, lambda o: next((d['source'] for d in r.dicts(o) if isinstance(d.get('source'), str)), ''), target={'symbol': s['id']}, **fields)
+            elif kind == 'outline':
+                put(kind, s['id'], domain, op, r.symbols, target={'file': s['file']}, **fields)
+            else:
+                put(kind, s['id'], domain, op, r.links if kind in LINKS else lambda o: set(r.ids(o)), target={'symbol': s['id']}, **fields)
+    if not again:
+        for i in plan['tests']:
+            put('test targets', i, 'change', 'tests', r.tests, target={'symbol': i})
+        for q in plan['texts']:
+            put('text', q, 'search', 'text', r.places, query=q, limit=1000, max_bytes=50_000_000)
+        put('dead code', 'project', 'analyze', 'dead_code', lambda o: {d['id'] for d in o.get('dead_code') or []}, limit=1_000_000)
+        put('overview', 'project', 'explore', 'outline', lambda o: json.dumps(o, sort_keys=True))
+    return out, {k: round(sorted(v)[len(v) // 2], 1) for k, v in ms.items()}
+
+
+SHOWN = {OLD: set(), NEW: set()}
+
+
+# ---------------------------------------------------------------- what is asked
+
+TEST = re.compile(r'(^|/)(tests?|specs?|testing|__tests__|testdata|benchmarks?)(/|$)|_test\.|\.spec\.|\.test\.|Tests?\.\w+$|/test_[^/]*$|(^|/)src/test/', re.I)
+USE = "('calls', 'references', 'instantiates', 'implements', 'extends', 'composes')"
+
+
+def draw(home, files):
+    """the symbols, tests and text searches; everything from the list of v0.64.14 and the source"""
+    repo, c = home.repo, home.store()
+    r = Reader(repo, home.path)
+    users = dict(c.execute(f'SELECT to_id, count(DISTINCT from_id) FROM edges WHERE kind IN {USE}{home.main["edges"]} GROUP BY 1'))
+    rows = []
+    for i, kind, name, f, l in c.execute(f"SELECT id, kind, name, file_path, start_line FROM nodes WHERE kind IN ('function', 'method', 'type', 'interface'){home.main['nodes']}"):
+        f = r.path(f)
+        if f in files and l and i.startswith(repo + '/') and re.fullmatch(r'[A-Za-z_$~][\w$]*[?!=]?', name or '') and f.startswith(ONLY.get(repo, '')):
+            rows.append({'id': i, 'kind': 'type' if kind == 'interface' else kind, 'name': name, 'file': f, 'line': l, 'users': users.get(i, 0)})
+    c.close()
+    rows.sort(key=lambda s: s['id'])
+    out, pools = [], {}
+    for half, some in (('many', [s for s in rows if s['users'] >= 3]), ('rest', [s for s in rows if s['users'] < 3])):
+        part = collections.defaultdict(list)
+        for s in some:
+            part[s['kind']].append(s)
+        for k in part:
+            random.Random(f'{SEED} {repo} {half} {k}').shuffle(part[k])
+        chosen = []
+        while len(chosen) < 75 and any(part.values()):   # in equal parts, as far as the language has them
+            for k in sorted(part):
+                if part[k] and len(chosen) < 75:
+                    chosen.append(part[k].pop())
+        pools[half] = chosen
+        out += [{**s, 'half': half} for s in chosen]
+    tests = [s['id'] for s in pools['many'] if not TEST.search(s['file'])][:20]
+
+    rnd, lines, comments = random.Random(f'{SEED} {repo} text'), [], []
+    code = {f for s in rows for f in (s['file'],)}
+    for f in sorted(code):
+        for t in files[f]:
+            t = t.strip()
+            if re.match(r'(//+|#+|\*+|--)\s+\w', t):
+                comments += re.findall(r'\b[A-Za-z]{4,} [a-z]{4,}\b', t)
+            elif 18 <= len(t) <= 90 and t.isascii() and re.search(r'\w{4}', t):
+                lines.append(t)
+    names = sorted({s['name'] for s in rows if len(s['name']) >= 6})
+    texts, many = [], lambda q: sum(q in t for f in files for t in files[f])
+    for pool, n in ((names, 10), (sorted(set(lines)), 10), (sorted(set(comments)), 10)):
+        got = 0
+        for q in rnd.sample(pool, min(len(pool), 400)):
+            if got < n and q not in texts and 1 <= many(q) <= 700:
+                texts.append(q)
+                got += 1
+    say(f'SAMPLE {repo}: {len(rows)} functions, methods and types; drawn', dict(Counter((s['half'], s['kind']) for s in out)), f'; {len(tests)} for tests, {len(texts)} text searches')
+    return {'symbols': out, 'tests': tests, 'texts': texts}
+
+
+# ---------------------------------------------------------------- why a link is missing
+
+plain = lambda i: re.sub(r'(_L\d+|#\w+)+$', '', re.split(r'::|\.', i)[-1]) if '::' in i else i.rsplit('/', 1)[-1]
+
+
+class Causes:
+    def __init__(self, home, places):
+        c, self.r = home.store(), Reader(home.repo, home.path)
+        self.at, self.nodes, self.by_name = collections.defaultdict(list), {}, collections.defaultdict(list)
+        for f, t, k, file, line, o in c.execute(f'SELECT from_id, to_id, kind, file_path, line, origin FROM edges WHERE 1 = 1{home.main["edges"]}'):
+            p = self.r.path(file), line
+            if p in places:
+                self.at[p].append((f, t, k, o or '-'))
+        for i, k, n, f, l in c.execute(f'SELECT id, kind, name, file_path, start_line FROM nodes WHERE 1 = 1{home.main["nodes"]}'):
+            self.nodes[i] = (k, n, self.r.path(f), l)
+            if k in ('function', 'method'):
+                self.by_name[n].append((self.r.path(f), l, i))
+        c.close()
+
+    def spread(self, t, file):
+        """where the candidates of a name are, seen from the caller's file"""
+        some = {x[0] for x in self.by_name.get(plain(t), ())}
+        n, folder = len(self.by_name.get(plain(t), ())), file.rsplit('/', 1)[0] if '/' in file else ''
+        near = {x for x in some if (x.rsplit('/', 1)[0] if '/' in x else '') == folder and x != file}
+        own = sum(x[0] == file for x in self.by_name.get(plain(t), ()))
+        return 'only one candidate' if n <= 1 else 'own file' if own > 1 else 'one other file of the folder' if len(near) == 1 and not own else 'several files of the folder' if near else 'elsewhere'
+
+    def why(self, link):
+        f, t, file, line, kind = link
+        here = self.at.get((file, line), ())
+        same = [e for e in here if e[0] == f and e[1] == t]
+        if same:
+            org = sorted({e[3] for e in same})
+            return f'hidden as a name match, {self.spread(t, file)}' if set(org) <= {'text_matched', 'speculative'} else 'in the store and not hidden, but not in the answer', org
+        if t in self.nodes and f in self.nodes and (e := next((e for e in here if e[1] == t), None)):
+            return 'starts at another symbol', [e[0]]
+        if (e := next((e for e in here if e[0] == f and e[1] in self.nodes and plain(e[1]) == plain(t) and e[1] != t), None)):
+            return 'leads to another declaration', [e[1], e[3]]
+        if (e := next((e for e in here if 'unresolved' in e[1] and plain(e[1]) == plain(t)), None)):
+            return 'left open', [e[1]]
+        if (e := next((e for e in here if plain(e[1]) == plain(t) and e[1] not in self.nodes), None)):
+            return 'leads out of the project', [e[1]]
+        if t not in self.nodes or f not in self.nodes:
+            return 'a symbol has another ID or is gone', [i for i in (f, t) if i not in self.nodes]
+        return 'no link to that name at this place', [f'{e[2]} {e[1]}' for e in here[:3]]
+
+
+def show_link(files, link, note, new, old):
+    f, t, file, line, kind = link
+    x = files.get(file) or []
+    say(f'   {kind} {file}:{line}  {f.split("/", 1)[-1]}  ->  {t.split("/", 1)[-1]}   (v0.64.14: {old}; now: {note})')
+    for i in range(max(1, line - 1), min(len(x), line + 1) + 1):
+        say(f'       {">" if i == line else " "} {i}: {x[i - 1].strip()[:150]}')
+    for i in [t, *[n for n in note if n in new.nodes and n != f][:1]]:
+        if i in new.nodes and (d := files.get(new.nodes[i][2])) and new.nodes[i][3] and new.nodes[i][3] <= len(d):
+            say(f'         {"asked" if i == t else "now  "} {new.nodes[i][2]}:{new.nodes[i][3]}: {d[new.nodes[i][3] - 1].strip()[:150]}')
+    others = [c for c in new.by_name.get(plain(t), ()) if c[2] != t]
+    if others:
+        say(f'         {len(others)} more with this name, for example ' + ', '.join(f'{c[0]}:{c[1]}' for c in others[:3]))
+
+
+# ---------------------------------------------------------------- one project
+
+def project(repo):
+    files = {}
+    for f in subprocess.run(['git', 'ls-files'], cwd=SRC / repo, capture_output=True, text=True).stdout.splitlines():
+        try:
+            if (SRC / repo / f).is_file() and (SRC / repo / f).stat().st_size < 3_000_000:
+                files[f] = (SRC / repo / f).read_text().split('\n')
+        except (UnicodeDecodeError, OSError):
+            pass
+    say(f'\n######## {repo}: {len(files)} text files')
+    homes, answers, noise, times, plan = {}, {}, {}, {}, None
+    for v in (OLD, NEW):
+        h = homes[v] = Home(v, repo)
+        tracked = h.up()
+        ready, row = h.settle()
+        say(f'LISTED {repo} {v}:', {k: row.get(k) for k in ('files', 'nodes', 'edges')}, f'tracked in {tracked} s, ready {ready} s later')
+        plan = plan or draw(h, files)
+        m = Mcp(h)
+        for _ in range(60):   # a real answer first, then the questions
+            why, o = m.question('search', 'symbols', query=plan['symbols'][0]['name'], limit=10)
+            if o and Reader(repo, h.path).ids(o):
+                break
+            time.sleep(2)
+        check(len(m.tools) in range(18, 26), f'{repo} {v}: the session has the short tools ({len(m.tools)})')
+        t = time.time()
+        answers[v], times[v] = ask_all(m, Reader(repo, h.path), plan)
+        noise[v], _ = ask_all(m, Reader(repo, h.path), plan, again=True)
+        say(f'ASKED {repo} {v}: {len(answers[v])} questions in {time.time() - t:.0f} s; fields that this version does not take: {sorted(m.unplaced) or "none"}')
+        m.p.stdin.close()
+        h.stop()
+
+    a, b = answers[OLD], answers[NEW]
+    data = {'repo': repo, 'symbols': plan['symbols'], 'missing': {}, 'extra': {}, 'refused': [], 'causes': []}
+    say(f'\n==== {repo}: the answers. Missing = v0.64.14 has it, the new version does not')
+    total = Counter()
+    for kind in [*KINDS, 'test targets', 'text', 'dead code']:
+        keys = [k for k in a if k[0] == kind]
+        row = Counter()
+        for k in keys:
+            (why, x, marks, *_), (why2, y, marks2, *_) = a[k], b[k]
+            row['asked'] += 1
+            if why or why2:
+                row['refused by both' if why and why2 else 'refused only by v0.64.14' if why else 'REFUSED ONLY BY THE NEW VERSION'] += 1
+                data['refused'].append((k, why, why2))
+                continue
+            row['cut, old'] += bool(marks)
+            row['cut, new'] += bool(marks2)
+            if kind == 'source':
+                row['different text'] += x != y
+                if x != y:
+                    data['missing'].setdefault(kind, []).append((k[1], list(difflib.unified_diff(x.split('\n'), y.split('\n'), lineterm='', n=0))[2:8]))
+                continue
+            if marks or marks2:
+                continue
+            x, y = set(x), set(y)
+            row['rows, old'] += len(x)
+            row['rows, new'] += len(y)
+            row['missing'] += len(x - y)
+            row['extra'] += len(y - x)
+            row['answers with missing rows'] += bool(x - y)
+            row['empty now, not before'] += bool(x) and not y
+            if x - y:
+                data['missing'].setdefault(kind, []).append((k[1], sorted(x - y)[:3000]))
+            if y - x:
+                data['extra'].setdefault(kind, []).append((k[1], sorted(y - x)[:3000]))
+        share = f"{100 * row['missing'] / row['rows, old']:.2f} %" if row['rows, old'] else '-'
+        say(f'ANSWERS {repo} | {kind}: ' + ', '.join(f'{n} {c}' for n, c in row.items() if c or n in ('missing', 'extra')) + f' | missing {share} | median {times[OLD].get(kind)} and {times[NEW].get(kind)} ms')
+        n = Counter()
+        for v in (OLD, NEW):
+            for k, z in noise[v].items():
+                if k[0] == kind and answers[v][k][1] != z[1]:
+                    n[v] += 1
+        if n:
+            say(f'  NOISE {repo} | {kind}: asked twice, a different answer: {dict(n)} of {len([k for k in noise[OLD] if k[0] == kind])}')
+        total.update({'asked': row['asked'], 'cut': row['cut, old'] + row['cut, new'], 'refused by both': row['refused by both']})
+    for (k, why, why2) in data['refused'][:12]:
+        say(f'  REFUSED {k}: v0.64.14: {why}; new: {why2}')
+    for k, v in (data['missing'].get('source') or [])[:6]:
+        say(f'  SOURCE {k}: {v}')
+
+    # search: does the asked symbol, or an exact name, get lost?
+    lost, worse = [], []
+    for s in plan['symbols']:
+        (w, x, *_), (w2, y, *_) = a['search', s['id']], b['search', s['id']]
+        if w or w2:
+            continue
+        exact = lambda ids: [i for i in ids if plain(i) == s['name']]
+        if s['id'] in x and s['id'] not in y:
+            lost.append((s['id'], len(exact(x)), len(exact(y))))
+        if [i for i in exact(x) if i not in y] and len(exact(y)) < len(y):
+            worse.append((s['id'], [i for i in exact(x) if i not in y][:2], [i for i in y if plain(i) != s['name']][:2]))
+    say(f"SEARCH {repo}: the asked symbol is in the first ten of v0.64.14: {sum(s['id'] in (a['search', s['id']][1] or ()) for s in plan['symbols'])}, of the new version: {sum(s['id'] in (b['search', s['id']][1] or ()) for s in plan['symbols'])}; "
+        f'only in v0.64.14: {len(lost)}; an exact name lost although other names are listed: {len(worse)}')
+    for x in lost[:5]:
+        say('  LOST', x)
+    for x in worse[:8]:
+        say('  WORSE', x)
+
+    # the files are the reference for the text search
+    for q in plan['texts']:
+        (w, x, mk, *_), (w2, y, mk2, *_) = a['text', q], b['text', q]
+        if not (w or w2) and x != y:
+            ref = {(f, i) for f in files for i, t in enumerate(files[f], 1) if q in t}
+            say(f'  TEXT {q!r}: in the files {len(ref)}, v0.64.14 {len(x)} ({len(x - ref)} wrong), new {len(y)} ({len(y - ref)} wrong); missing now {sorted(x - y)[:3]}, extra now {sorted(y - x)[:3]}')
+
+    # the links
+    missing, seen = {}, {}
+    for (kind, about), (w, x, mk, org, _) in a.items():
+        if kind in LINKS and not w and not b[kind, about][0]:
+            seen.update(org)
+            if not mk and not b[kind, about][2]:
+                for l in set(org) - set(b[kind, about][3]):
+                    missing.setdefault(l, []).append(kind)
+    places = {(l[2], l[3]) for l in missing}
+    new, old = Causes(homes[NEW], places), Causes(homes[OLD], places)
+    say(f'\n==== {repo}: {len(missing)} of {len(seen)} different links are missing ({100 * len(missing) / max(1, len(seen)):.2f} %), by cause')
+    groups = collections.defaultdict(list)
+    for l in sorted(missing):
+        cause, note = new.why(l)
+        origin = next((e[3] for e in old.at.get((l[2], l[3]), ()) if e[0] == l[0] and e[1] == l[1] and e[2] == l[4]), seen[l])
+        groups[cause].append((l, note, origin))
+        data['causes'].append((*l, cause, note, origin, sorted(set(missing[l]))))
+    for cause, some in sorted(groups.items(), key=lambda g: -len(g[1])):
+        say(f'CAUSE {repo} | {cause}: {len(some)} links ({100 * len(some) / max(1, len(seen)):.2f} %) to {len({x[0][1] for x in some})} symbols | kinds {dict(Counter(x[0][4] for x in some).most_common(6))} | in v0.64.14 {dict(Counter(x[2] for x in some))} | missing in {dict(Counter(q for x in some for q in set(missing[x[0]])))}')
+        for l, note, origin in random.Random(f'{SEED} {repo} {cause}').sample(some, min(10, len(some))):
+            show_link(files, l, note, new, origin)
+
+    # unused symbols, in both directions
+    for title, x, y, users in (('no longer called unused', a, b, new), ('NEWLY CALLED UNUSED', b, a, old)):
+        only = sorted((x['dead code', 'project'][1] or set()) - (y['dead code', 'project'][1] or set()))
+        say(f'\nUNUSED {repo} | {title}: {len(only)}')
+        for i in random.Random(f'{SEED} {repo} {title}').sample(only, min(12, len(only))):
+            k, n, f, l = users.nodes.get(i) or (old if users is new else new).nodes.get(i) or ('?', plain(i), '?', 0)
+            uses = [(g, j) for g in files for j, t in enumerate(files[g], 1) if (g, j) != (f, l) and re.search(rf'(?<!\w){re.escape(n)}(?!\w)', t)]
+            say(f'   {k} {i.split("/", 1)[-1]} at line {l}: {(files.get(f) or [""] * (l + 1))[l - 1].strip()[:110]}')
+            say(f'        the name is in {len(uses)} other lines, for example ' + '; '.join(f'{g}:{j}: {files[g][j - 1].strip()[:90]}' for g, j in uses[:2]))
+        data.setdefault('unused', {})[title] = only[:4000]
+
+    (w, x, *_), (w2, y, *_) = a['overview', 'project'], b['overview', 'project']
+    if not (w or w2):
+        flat = lambda o, p='': {k2: v2 for k, v in (o.items() if isinstance(o, dict) else enumerate(o)) for k2, v2 in flat(v, f'{p}.{k}').items()} if isinstance(o, (dict, list)) else {p: o}
+        x, y = flat(json.loads(x)), flat(json.loads(y))
+        x, y = ({k: v for k, v in z.items() if str(homes[OLD].d) not in str(v) and str(homes[NEW].d) not in str(v)} for z in (x, y))
+        diff = [k for k in sorted(x.keys() | y.keys()) if x.get(k) != y.get(k)]
+        say(f'\nOVERVIEW {repo}: {len(x)} and {len(y)} values, {len(diff)} differ: ' + '; '.join(f'{k}: {str(x.get(k))[:50]} / {str(y.get(k))[:50]}' for k in diff[:25]))
+
+    check(len(plan['symbols']) == 150, f'{repo}: 150 symbols ({len(plan["symbols"])})')
+    check(total['cut'] * 100 <= total['asked'], f'{repo}: at most 1 % of the answers are cut ({total["cut"]} of {2 * total["asked"]})')
+    check(total['refused by both'] * 20 <= total['asked'], f'{repo}: hardly a question is refused by both ({total["refused by both"]} of {total["asked"]})')
+    check(len(seen) > 500, f'{repo}: enough links to compare ({len(seen)})')
+    if repo == 'redis':
+        check(sum(len(x) for c, x in groups.items() if c.startswith('hidden')) > 20, 'control: the callers that are hidden in C are found')
+    z = base64.b64encode(gzip.compress(json.dumps(data).encode(), 9)).decode()
+    say(f'\nDATA {repo} {len(z)}')
+    for i in range(0, min(len(z), 1_500_000), 4000):
+        print('DATA+', z[i:i + 4000])
+    sys.stdout.flush()
+
+
+def self_test():
+    """the comparison itself, on made-up answers"""
+    r = Reader('p', '/x/p')
+    o = {'edges': [{'from': 'p/a.c::f', 'to': 'p/b.c::g', 'file_path': 'p/a.c', 'line': 3, 'kind': 'calls', 'origin': 'text_matched'}, {'from': 'p/a.c::h', 'to': 'p/b.c::g', 'file_path': '/x/p/a.c', 'line': 9, 'kind': 'calls'}], 'truncated': False}
+    l = r.links(o)
+    check(l == {('p/a.c::f', 'p/b.c::g', 'a.c', 3, 'calls'): 'text_matched', ('p/a.c::h', 'p/b.c::g', 'a.c', 9, 'calls'): '-'} and not cut_marks(o) and cut_marks({'_truncated_by_limit': True, 'rows': []}), 'self-test: links and cuts are read')
+    check([plain(i) for i in ('p/a.go::Server.Close', 'p/b.h::get_L2608', 'unresolved::run', 'p/a.py::C.m#param:x')] == ['Close', 'get', 'run', 'm#param:x'], 'self-test: names are read')
+    check(r.tests({'test_targets': [{'file': 'p/a_test.go', 'tests': ['TestA', 'TestB']}]}) == {('a_test.go', 'TestA'), ('a_test.go', 'TestB')}, 'self-test: tests are read')
+
+
+if __name__ == '__main__':
+    self_test()
+    for repo in sys.argv[1:]:
+        try:
+            project(repo)
+        except (Exception, SystemExit):
+            traceback.print_exc()
+            check(False, f'{repo}: stopped by an error')
+            subprocess.run(['pkill', '-f', 'gortex daemon'])
+        shutil.rmtree(W / f'{OLD[:3]}-{repo}', ignore_errors=True), shutil.rmtree(W / f'{NEW[:3]}-{repo}', ignore_errors=True)
+    say('\nRESULT', f'BAD {len(BAD)} checks failed' if BAD else 'all good', '(the findings are in ANSWERS, SEARCH, CAUSE and UNUSED, not in this line)')
+    sys.exit(bool(BAD))
+END
+
+for p in $PROJECTS; do
+  a=$(address $p) || fail "no address for $p"
+  git init -q -b main $U/src/$p && git -C $U/src/$p fetch -q --depth 1 "https://github.com/${a% *}" "${a#* }" && git -C $U/src/$p checkout -q -B main FETCH_HEAD && [ "$(git -C $U/src/$p rev-parse HEAD)" = "${a#* }" ] || fail "no clone of $p"
+  echo "$p: ${a% *} at ${a#* }, $(git -C $U/src/$p ls-files | wc -l) files"
+  [ -f $U/src/$p/go.mod ] && (cd $U/src/$p && GOMODCACHE=$U/gomod GOPATH=$U/gopath go mod download 2>&1 | tail -2)
+done
+step "the questions"
+python3 -I $U/ask.py $PROJECTS
