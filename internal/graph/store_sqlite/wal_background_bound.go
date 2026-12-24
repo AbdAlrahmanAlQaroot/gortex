@@ -59,8 +59,10 @@ import (
 // the reclaim threshold; 2 or 3 stops holding (every waiting writer proceeds
 // then); its context ended; or a miss — the reclaim reported a reader that
 // outlasted its wait, or walBoundMaxPark elapsed. One line then names what
-// blocked it, and for walBoundMissCooldown writers are paced instead
-// (paceWALOverBound): the log still grows while a reader pins it, but slowly.
+// blocked it, and nobody waits for walBoundMissCooldown. Behind a reader
+// writers are paced meanwhile (paceWALOverBound): the log still grows while it
+// is pinned, but slowly. Without one the copy was only slower than the wait,
+// as on a slow disk, and writers go on at full speed.
 // The bulk window of a first index has rules of its own (first_load_copy.go).
 
 // Vars, not consts, only so the in-package cases can shorten them;
@@ -71,8 +73,8 @@ var (
 	walBoundMaxPark = walReclaimLaneBudget
 	// The emergency brake shares the lane budget, independently of the bound.
 	walReclaimBrakeMaxPark = walReclaimLaneBudget
-	// walBoundMissCooldown: after a miss writers are paced for this long
-	// instead of waiting for a reset.
+	// walBoundMissCooldown: after a miss nobody waits for a reset for this
+	// long; behind a reader writers are paced meanwhile.
 	walBoundMissCooldown = 30 * time.Second
 	// walBoundPaceBytesPerSecond is how fast paced writers may grow the log.
 	walBoundPaceBytesPerSecond int64 = 2 << 20
@@ -132,7 +134,8 @@ type walBoundState struct {
 	bytes     atomic.Int64 // the installed bound, 0 when none
 	threshold atomic.Int64 // the reclaim threshold it was installed with
 	waiting   atomic.Int32 // writers waiting now (mirror of count)
-	cooldown  atomic.Int64 // unix nanos until which writers are paced after a miss
+	cooldown  atomic.Int64 // unix nanos until which nobody waits after a miss
+	pinned    atomic.Bool  // a reader caused that miss: writers are paced meanwhile
 
 	parks, resets, misses atomic.Int64
 	paced                 atomic.Int64 // acquisitions slowed during a cool-down
@@ -356,6 +359,9 @@ func (s *Store) admitWALBound(ctx context.Context) error {
 		return s.waitForWALBound(ctx, mark)
 	}
 	if cooling {
+		if !b.pinned.Load() {
+			return nil
+		}
 		return s.paceWALOverBound(ctx, mark)
 	}
 	return s.waitForWALBound(ctx, mark)
@@ -495,7 +501,9 @@ func (s *Store) waitForWALBound(ctx context.Context, at WALWriteMark) error {
 			return nil // the loader's next copy gets through
 		}
 		if now.Sub(ep.started) >= walBoundMaxPark {
-			s.walBoundMiss(ep, "park_cap", s.walBoundOldestReader(now))
+			// A reader that began during the wait did not cause it.
+			_, pinned := s.readGate.oldestReaderAtCheckpointStart(ep.started, now)
+			s.walBoundMiss(ep, "park_cap", s.walBoundOldestReader(now), pinned)
 			return nil
 		}
 		if now.Sub(lastWake) >= walBoundWakeEvery {
@@ -529,9 +537,10 @@ func (s *Store) wakeWALReclaimForBound() {
 	}
 }
 
-// walBoundMiss ends ep for a miss: every waiting writer proceeds, writers are
-// paced for walBoundMissCooldown, and one line says why.
-func (s *Store) walBoundMiss(ep *walBoundEpisode, cause, blocker string) {
+// walBoundMiss ends ep for a miss: every waiting writer proceeds, nobody waits
+// for walBoundMissCooldown, and one line says why. pinned: a reader kept the
+// log from being reset, so writers are paced meanwhile.
+func (s *Store) walBoundMiss(ep *walBoundEpisode, cause, blocker string, pinned bool) {
 	b := &s.walBound
 	b.mu.Lock()
 	if ep == nil || ep.ended {
@@ -540,6 +549,7 @@ func (s *Store) walBoundMiss(ep *walBoundEpisode, cause, blocker string) {
 	}
 	// The cool-down starts before the episode ends, under the same lock join
 	// takes, so no writer can start a new episode in between.
+	b.pinned.Store(pinned)
 	b.cooldown.Store(time.Now().Add(walBoundMissCooldown).UnixNano())
 	parked := b.count
 	b.waited = 0
@@ -551,9 +561,9 @@ func (s *Store) walBoundMiss(ep *walBoundEpisode, cause, blocker string) {
 	b.mu.Unlock()
 	b.misses.Add(1)
 	st := s.WALReclaimStats()
-	log.Printf("store_sqlite: wal bound missed cause=%s parked=%d waited=%s wal_bytes=%d bound=%d reclaim_last=%s/%s blocker=%q cooldown=%s",
+	log.Printf("store_sqlite: wal bound missed cause=%s parked=%d waited=%s wal_bytes=%d bound=%d reclaim_last=%s/%s blocker=%q cooldown=%s paced=%t",
 		cause, parked, time.Since(ep.started).Round(time.Millisecond), s.retirementLogBytes(), b.bytes.Load(),
-		st.LastOutcome, st.LastReason, blocker, walBoundMissCooldown)
+		st.LastOutcome, st.LastReason, blocker, walBoundMissCooldown, pinned)
 }
 
 // noteWALBoundAttempt hands a bound attempt's outcome to the waiting
@@ -574,6 +584,6 @@ func (s *Store) noteWALBoundAttempt(res walReclaimResult) {
 	case res.hasBlocker && ep != nil && s.walBoundAttempt():
 		// Only while the attempt's conditions still hold: an edit that cut
 		// the attempt short releases the writers itself and is no miss.
-		s.walBoundMiss(ep, "reader", fmt.Sprintf("%s (age %s)", res.blocker.Label, res.blocker.Age.Round(time.Millisecond)))
+		s.walBoundMiss(ep, "reader", fmt.Sprintf("%s (age %s)", res.blocker.Label, res.blocker.Age.Round(time.Millisecond)), true)
 	}
 }
