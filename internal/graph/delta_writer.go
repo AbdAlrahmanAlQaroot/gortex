@@ -686,6 +686,7 @@ func (dw *DeltaWriter) AddBatch(nodes []*Node, edges []*Edge) {
 	dw.claimSources(sources)
 	dw.suppressBelowBuiltins(edges)
 	dw.noteImportSources(edges)
+	dw.work.materializeRows(nil, dw.restatedRows(edges))
 	dw.work.AddBatch(dw.keepBelowSharedCopies(nodes), edges)
 }
 
