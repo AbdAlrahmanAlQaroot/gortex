@@ -446,10 +446,12 @@ maintenance lane.
 
 A wait is capped at 10 s. The cap, or a reader that keeps the log pinned past
 the reclaim's wait, ends it as a miss, and one `wal bound missed` log line names
-the oldest reader. For the next 30 s background writers are then paced instead
-of stopped: they add about 2 MiB/s to the log, and one write waits at most 10 s,
-so very large writes can go a little faster. The first index of a repository
-moves its log into the database file while it loads and is not paced.
+the oldest reader. For the next 30 s background writers are not stopped again. If
+a reader kept the log pinned for the whole wait, they are paced: they add about
+2 MiB/s to the log, and one write waits at most 10 s, so very large writes can go
+a little faster. If moving the log into the database file only took longer than
+the wait, as on a slow disk, they go on at full speed. The first index of a
+repository moves its log into the database file while it loads and is not paced.
 
 The bound defaults to four times `GORTEX_SQLITE_WAL_RECLAIM_MB` (1 GiB at the
 default 256 MiB threshold). `GORTEX_SQLITE_WAL_BOUND_MB` overrides it, clamped

@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,6 +51,7 @@ func TestWALBoundPacesWritersBehindALongReader(t *testing.T) {
 	prev := walBoundPaceBytesPerSecond
 	walBoundPaceBytesPerSecond = 4 << 20
 	defer func() { walBoundPaceBytesPerSecond = prev }()
+	logs := captureReclaimLog(t)
 	s, path := openWALBoundStore(t)
 	unpin := pinWAL(t, s)
 	load := newWALBoundLoad(s, path)
@@ -63,6 +65,7 @@ func TestWALBoundPacesWritersBehindALongReader(t *testing.T) {
 	require.Positive(t, grown, "a paced writer makes progress")
 	require.Less(t, grown, allowed+(4<<20))
 	require.Positive(t, s.WALReclaimStats().BoundPaced)
+	require.Contains(t, logs.String(), "paced=true")
 	load.finish()
 	require.NoError(t, load.firstErr())
 
@@ -79,6 +82,39 @@ func TestWALBoundPacesWritersBehindALongReader(t *testing.T) {
 		s.writeMu.Unlock() // or the store could not close
 	}
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+// Without a reader the wait ends in a miss when the copy takes longer, as on a
+// slow disk. The writer then goes on at full speed: nothing pins the log. A
+// reader that began during the wait changes nothing.
+func TestWALBoundDoesNotPaceWritersBehindASlowCopy(t *testing.T) {
+	setWALBoundTiming(t, time.Second, time.Hour)
+	var slow atomic.Pointer[Store]
+	prev := walCheckpointCallObserver
+	walCheckpointCallObserver = func(mode string, _ time.Time, _ time.Duration) {
+		s := slow.Load()
+		if s == nil || mode != "PASSIVE" {
+			return
+		}
+		for end := time.Now().Add(20 * time.Second); walBoundProbe(s).misses == 0 && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	t.Cleanup(func() { walCheckpointCallObserver = prev })
+	logs := captureReclaimLog(t)
+	s, path := openWALBoundStore(t)
+	slow.Store(s)
+	load := newWALBoundLoad(s, path)
+	defer load.finish()
+	load.startWriters(1, 0, func(k int) (int64, error) { return boundChurnWrite(s, k) })
+	require.Eventually(t, func() bool { return walBoundProbe(s).waiting > 0 }, 20*time.Second, time.Millisecond)
+	pinWAL(t, s)
+	require.Eventually(t, func() bool { return walBoundProbe(s).misses > 0 }, 20*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return s.retirementLogBytes() > 2*walBoundCaseBytes }, 30*time.Second, time.Millisecond)
+	load.finish()
+	require.NoError(t, load.firstErr())
+	require.Zero(t, s.WALReclaimStats().BoundPaced)
+	require.Contains(t, logs.String(), "paced=false")
 }
 
 // Edits that keep ending the wait do not keep the blocked reset quiet.
