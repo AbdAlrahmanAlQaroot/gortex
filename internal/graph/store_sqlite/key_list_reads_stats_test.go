@@ -185,6 +185,13 @@ func TestKeyListReadsAndNameLookupsSeekUnderEveryStatisticsState(t *testing.T) {
 			{"GetOutEdgesByNodeIDs", func() { require.NotEmpty(t, s.GetOutEdgesByNodeIDs(ids)) }},
 			{"GetInEdgeIdentitiesByNodeIDs", func() { require.NotEmpty(t, s.GetInEdgeIdentitiesByNodeIDs(ids)) }},
 			{"InDegreeForNodes", func() { require.NotEmpty(t, s.InDegreeForNodes(ids)) }},
+			{"file summary", func() {
+				require.NoError(t, s.WithFileEditingContextReader(t.Context(), func(_ context.Context, r graph.FileEditingContextRows) error {
+					require.NotEmpty(t, r.GetOutEdgesByNodeIDs(ids))
+					require.NotEmpty(t, r.GetInEdgesByNodeIDs(ids))
+					return nil
+				}))
+			}},
 		}
 	}
 	// Each read's statements, as the read pool ran them, planned under the
@@ -236,7 +243,11 @@ func TestKeyListReadsAndNameLookupsSeekUnderEveryStatisticsState(t *testing.T) {
 				}
 				plan := planOfUnbound(t, s, q)
 				t.Logf("%-38s %-30s %s", state.name, r.name, plan)
-				for _, bad := range forbidden {
+				unwanted := forbidden
+				if r.name == "file summary" {
+					unwanted = walks // it names its indexes, whatever the statistics say
+				}
+				for _, bad := range unwanted {
 					require.NotContains(t, plan, bad, "%s under %s: %s", r.name, state.name, q)
 				}
 			}
