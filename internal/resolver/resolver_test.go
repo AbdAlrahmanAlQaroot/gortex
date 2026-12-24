@@ -172,9 +172,8 @@ func TestResolveAll_InternalCall(t *testing.T) {
 // bare-name call to the sole same-file or same-package definition is
 // grammar-grounded and structurally unambiguous, so it must be stamped
 // ast_resolved (above the name-only tier find_usages suppresses by default).
-// Ambiguous picks and non-call edges are stamped text_matched explicitly so
-// adaptive selection can drop them as known name matches instead of treating
-// them as indeterminate legacy bindings.
+// Ambiguous picks and non-call edges stay unstamped: which function is meant
+// is open, but adaptive selection must not drop them as chance name matches.
 func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 	t.Run("same-file unique call is ast_resolved", func(t *testing.T) {
 		g := graph.New()
@@ -190,7 +189,7 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		assert.Equal(t, graph.OriginASTResolved, e.Origin, "unique same-file call must be ast_resolved")
 	})
 
-	t.Run("ambiguous same-package pick is stamped text_matched", func(t *testing.T) {
+	t.Run("ambiguous same-package pick stays unstamped", func(t *testing.T) {
 		g := graph.New()
 		g.AddNode(&graph.Node{ID: "pkg/a_linux.go", Kind: graph.KindFile, Name: "a_linux.go", FilePath: "pkg/a_linux.go", Language: "go"})
 		g.AddNode(&graph.Node{ID: "pkg/a_darwin.go", Kind: graph.KindFile, Name: "a_darwin.go", FilePath: "pkg/a_darwin.go", Language: "go"})
@@ -205,10 +204,11 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 
 		New(g).ResolveAll()
 
-		assert.Equal(t, graph.OriginTextMatched, e.Origin,
-			"an ambiguous same-package pick must be a known suppressible name match")
+		assert.Contains(t, []string{"pkg/a_linux.go::Foo", "pkg/a_darwin.go::Foo"}, e.To)
+		assert.Empty(t, e.Origin, "an ambiguous same-package pick must stay visible")
+		assert.Zero(t, e.Confidence)
 	})
-	t.Run("ambiguous same-file pick is stamped text_matched", func(t *testing.T) {
+	t.Run("ambiguous same-file pick stays unstamped", func(t *testing.T) {
 		g := graph.New()
 		g.AddNode(&graph.Node{ID: "pkg/a.kt", Kind: graph.KindFile, Name: "a.kt", FilePath: "pkg/a.kt", Language: "kotlin"})
 		g.AddNode(&graph.Node{ID: "pkg/a.kt::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.kt", Language: "kotlin"})
@@ -219,8 +219,9 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 
 		New(g).ResolveAll()
 
-		assert.Equal(t, graph.OriginTextMatched, e.Origin,
-			"an ambiguous same-file pick must be a known suppressible name match")
+		assert.Contains(t, []string{"pkg/a.kt::Foo", "pkg/a.kt::T.Foo"}, e.To)
+		assert.Empty(t, e.Origin, "an ambiguous same-file pick must stay visible")
+		assert.Zero(t, e.Confidence)
 	})
 	t.Run("unique same-file value read stays unstamped", func(t *testing.T) {
 		g := graph.New()
@@ -251,7 +252,7 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		assert.Empty(t, e.Origin, "a unique same-package value read must stay indeterminate")
 		assert.Zero(t, e.Confidence)
 	})
-	t.Run("ambiguous same-file value read is stamped text_matched", func(t *testing.T) {
+	t.Run("ambiguous same-file value read stays unstamped", func(t *testing.T) {
 		g := graph.New()
 		g.AddNode(&graph.Node{ID: "pkg/a.kt::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.kt", Language: "kotlin"})
 		g.AddNode(&graph.Node{ID: "pkg/a.kt::T.Foo", Kind: graph.KindMethod, Name: "Foo", FilePath: "pkg/a.kt", Language: "kotlin"})
@@ -262,9 +263,9 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		New(g).ResolveAll()
 
 		assert.Equal(t, graph.EdgeReferences, e.Kind)
-		assert.Equal(t, graph.OriginTextMatched, e.Origin)
+		assert.Empty(t, e.Origin)
 	})
-	t.Run("ambiguous same-package value read is stamped text_matched", func(t *testing.T) {
+	t.Run("ambiguous same-package value read stays unstamped", func(t *testing.T) {
 		g := graph.New()
 		g.AddNode(&graph.Node{ID: "pkg/a_linux.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a_linux.go", Language: "go"})
 		g.AddNode(&graph.Node{ID: "pkg/a_darwin.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a_darwin.go", Language: "go"})
@@ -275,7 +276,7 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		New(g).ResolveAll()
 
 		assert.Equal(t, graph.EdgeReferences, e.Kind)
-		assert.Equal(t, graph.OriginTextMatched, e.Origin)
+		assert.Empty(t, e.Origin)
 	})
 	t.Run("unique same-package direct call is ast_resolved", func(t *testing.T) {
 		g := graph.New()
